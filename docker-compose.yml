@@ -20,7 +20,7 @@ services:
       - "8080:8080"
 
   mediamtx:
-    image: bluenviron/mediamtx:1.21.3
+    image: bluenviron/mediamtx:1.23.0
     restart: unless-stopped
     environment:
       # MediaMTX overrides any mediamtx.yml key with MTX_<UPPERCASE KEY>.
@@ -46,7 +46,7 @@ services:
       # 9997 (control API) is intentionally only reachable inside the compose network.
 
   postgres:
-    image: postgres:18-trixie
+    image: postgres:18-alpine
     user: "0:0"
     pull_policy: always
     restart: unless-stopped
@@ -64,7 +64,7 @@ services:
       start_period: 10s
 
   valkey:
-    image: valkey/valkey:9.1-trixie
+    image: valkey/valkey:9.2-alpine
     pull_policy: always
     restart: unless-stopped
     command: ["valkey-server", "--save", "60", "1", "--appendonly", "yes"]

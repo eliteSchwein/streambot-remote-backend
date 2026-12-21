@@ -4,7 +4,7 @@ use uuid::Uuid;
 
 use crate::{
     error::AppError,
-    routes::streambot::{load_moderator_map, moderator_map_contains},
+    routes::streambot::{STARTUP_METHOD, load_moderator_map, moderator_map_contains},
     session::Session,
     state::AppState,
 };
@@ -46,7 +46,8 @@ pub(crate) async fn websocket_instances(app: &AppState, session: &Session) -> Re
     let mut output = Vec::new();
     for row in rows {
         if let Some(role) = access_role(app, session, row.streamer_id, row.id).await? {
-            // Boot progress of the local backend (shown in the dashboard).
+            let startup_raw: Option<String> = conn.get(format!("streambot:{}:notify:{STARTUP_METHOD}", row.id)).await?;
+            let startup = startup_raw.and_then(|v| serde_json::from_str::<Value>(&v).ok());
             let bootup_raw: Option<String> = conn.get(format!("streambot:{}:notify:notify_bootup_stage", row.id)).await?;
             let bootup = bootup_raw.and_then(|v| serde_json::from_str::<Value>(&v).ok()).unwrap_or(Value::Null);
             output.push(json!({
@@ -57,6 +58,7 @@ pub(crate) async fn websocket_instances(app: &AppState, session: &Session) -> Re
                 "streamer_display_name": row.streamer_display_name,
                 "role": role,
                 "online": connections.contains_key(&row.id),
+                "startup": startup,
                 "bootup": bootup,
             }));
         }
@@ -81,7 +83,7 @@ pub(crate) async fn websocket_dashboard(app: &AppState, session: &Session, insta
     // after reconnecting. Keep this separate from dashboard sections so new
     // notify payloads do not have to masquerade as cards/sections.
     let mut notifications = Map::new();
-    for method in ["notify_twitch_user_list", "notify_bootup_stage"] {
+    for method in ["notify_twitch_user_list", STARTUP_METHOD, "notify_bootup_stage"] {
         let raw: Option<String> = conn.get(format!("streambot:{instance_id}:notify:{method}")).await?;
         if let Some(value) = raw.and_then(|v| serde_json::from_str(&v).ok()) {
             notifications.insert(method.to_owned(), value);

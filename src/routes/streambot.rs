@@ -20,13 +20,15 @@ use crate::{
     routes::{
         api::{websocket_create_instance, websocket_delete_instance, websocket_me, websocket_streamers, websocket_update_user_settings, websocket_user_settings},
         kofi::{websocket_delete_kofi_settings, websocket_kofi_settings, websocket_save_kofi_settings},
-        mod_panel::{valid_dashboard_section, websocket_dashboard, websocket_dashboard_action,
+        mod_panel::{require_access, valid_dashboard_section, websocket_dashboard, websocket_dashboard_action,
         websocket_instances},
         webcam::{remove_webcam_camera, start_webcam_stream, stop_all_webcam_streams, stop_webcam_stream, webcam_state_message},
     },
     session::{Session, get_session, random_token},
     state::AppState,
 };
+
+pub(super) const STARTUP_METHOD: &str = "notify_startup_update";
 
 const REGISTRATION_TTL_SECONDS: u64 = 30;
 const MAX_PIN_ATTEMPTS: i64 = 5;
@@ -305,10 +307,8 @@ pub async fn ws_instance(
 ) -> Result<impl IntoResponse, AppError> {
     let session = get_session(&state, &headers).await?;
 
-    // Authorize before upgrading. websocket_dashboard performs the same owner/mod
-    // access check used by the panel and also gives us the initial state.
-    let initial_dashboard = websocket_dashboard(&state, &session, instance_id).await?;
-    Ok(ws.on_upgrade(move |socket| handle_instance_socket(state, socket, session, instance_id, initial_dashboard)))
+    require_access(&state, &session, instance_id).await?;
+    Ok(ws.on_upgrade(move |socket| handle_instance_socket(state, socket, session, instance_id)))
 }
 
 async fn handle_instance_socket(
@@ -316,7 +316,6 @@ async fn handle_instance_socket(
     socket: WebSocket,
     session: Session,
     instance_id: Uuid,
-    initial_dashboard: Value,
 ) {
     let twitch_user_id = session.twitch_user_id.clone();
     let (mut sender, mut receiver) = socket.split();
@@ -340,6 +339,20 @@ async fn handle_instance_socket(
         return;
     }
 
+    // Register the listener before reading the baseline so an update during upgrade is queued.
+    let initial_dashboard = match websocket_dashboard(&state, &session, instance_id).await {
+        Ok(dashboard) => dashboard,
+        Err(error) => {
+            let _ = sender.send(Message::Text(json!({
+                "type":"notify_error",
+                "instance_id":instance_id,
+                "error":error.to_string()
+            }).to_string().into())).await;
+            drop(rx);
+            remove_instance_connection(&state, instance_id, &twitch_user_id).await;
+            return;
+        }
+    };
     let _ = sender.send(Message::Text(json!({
         "type":"snapshot",
         "data":initial_dashboard
@@ -1224,6 +1237,9 @@ async fn handle_streambot_message(
                     ).await;
                 }
             }
+            if let Some(startup) = dashboard.get(STARTUP_METHOD) {
+                publish_startup(state, &mut conn, streamer_id, instance_id, startup).await?;
+            }
         }
         "dashboard_update" => {
             let section = value.get("section").and_then(Value::as_str).unwrap_or("");
@@ -1248,6 +1264,10 @@ async fn handle_streambot_message(
             let method = value.get("method").and_then(Value::as_str).unwrap_or("");
             if method == "notify_music_cava" {
                 // CAVA is intentionally never mirrored through the cloud websocket.
+            } else if method == STARTUP_METHOD {
+                if let Some(startup) = value.get("data") {
+                    publish_startup(state, &mut conn, streamer_id, instance_id, startup).await?;
+                }
             } else if method == "notify_audio_update" || method == "notify_audio_outputs_update" {
                 let incoming = value.get("data").cloned().unwrap_or(Value::Null);
                 let field = if method == "notify_audio_outputs_update" { "outputs" } else { "data" };
@@ -1920,6 +1940,33 @@ async fn notify_instance_presence(state: &AppState, streamer_id: Uuid, instance_
     let message = json!({"type":"notify_instance_presence","instance_id":instance_id,"online":online});
     for user_id in instance_audience(state, streamer_id, instance_id).await { notify_user(state, &user_id, message.clone()).await; }
     notify_instance(state, instance_id, message).await;
+}
+
+/// Keep startup snapshots independent of card data so both sockets can recover after reconnecting.
+async fn publish_startup(
+    state: &AppState,
+    conn: &mut redis::aio::MultiplexedConnection,
+    streamer_id: Uuid,
+    instance_id: Uuid,
+    startup: &Value,
+) -> Result<(), AppError> {
+    let key = format!("streambot:{instance_id}:notify:{STARTUP_METHOD}");
+    if cache_json_full_with_delta(conn, key, startup).await?.is_none() {
+        return Ok(());
+    }
+
+    notify_instance(state, instance_id, json!({
+        "type": "update",
+        "method": STARTUP_METHOD,
+        "instance_id": instance_id,
+        "data": startup,
+    })).await;
+    notify_users(state, instance_audience(state, streamer_id, instance_id).await, json!({
+        "type": "notify_instance_startup",
+        "instance_id": instance_id,
+        "startup": startup,
+    })).await;
+    Ok(())
 }
 
 /// Sends the full cached boot progress of an instance to everyone who sees it
