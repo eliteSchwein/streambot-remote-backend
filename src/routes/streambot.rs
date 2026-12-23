@@ -6,11 +6,12 @@ use axum::{
     response::IntoResponse,
 };
 use futures_util::{SinkExt, StreamExt};
-use rand::Rng;
+use rand::RngExt;
 use redis::AsyncCommands;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
+use data_encoding::HEXLOWER;
 use sha2::{Digest, Sha256};
 use tokio::{sync::mpsc, time::{Duration, Instant, MissedTickBehavior}};
 use uuid::Uuid;
@@ -2083,7 +2084,7 @@ async fn notify_yolobox_preview_viewers(state: &AppState, _streamer_id: Uuid, in
 }
 
 pub fn sha256(value: &str) -> String {
-    format!("{:x}", Sha256::digest(value.as_bytes()))
+    HEXLOWER.encode(&Sha256::digest(value.as_bytes()))
 }
 
 fn bearer_token(headers: &HeaderMap) -> Option<String> {
@@ -2097,6 +2098,12 @@ fn bearer_token(headers: &HeaderMap) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Hashes are persisted, so the encoding must stay lowercase hex.
+    #[test]
+    fn sha256_is_lowercase_hex() {
+        assert_eq!(sha256("abc"), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+    }
 
     #[test]
     fn only_connected_moderators_are_listed() {

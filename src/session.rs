@@ -1,5 +1,5 @@
 use axum::http::{HeaderMap, header::COOKIE};
-use rand::{Rng, RngCore, distr::Alphanumeric};
+use rand::{Rng, RngExt, distr::Alphanumeric};
 use redis::AsyncCommands;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;

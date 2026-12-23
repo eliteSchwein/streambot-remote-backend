@@ -5,12 +5,12 @@ use axum::{
     extract::{Path, State},
 };
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 use url::Url;
 use uuid::Uuid;
 
 use crate::{
     error::AppError,
+    routes::streambot::sha256,
     session::Session,
     state::AppState,
 };
@@ -36,7 +36,7 @@ fn require_owner(session: &Session, streamer_id: Uuid) -> Result<(), AppError> {
 }
 
 fn hash_token(value: &str) -> String {
-    format!("{:x}", Sha256::digest(value.as_bytes()))
+    sha256(value)
 }
 
 fn webhook_url(state: &AppState, webhook_id: Uuid) -> String {

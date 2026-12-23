@@ -1,10 +1,9 @@
 use axum::{Json, extract::State, http::HeaderMap};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
-use crate::{error::AppError, models::StreamerSummary, session::random_token, state::AppState};
+use crate::{error::AppError, models::StreamerSummary, routes::streambot::sha256, session::random_token, state::AppState};
 
 #[derive(Serialize)]
 pub struct InstanceAuthResponse {
@@ -44,7 +43,7 @@ async fn authenticate_instance(
             AppError::Unauthorized
         })?;
 
-    let hash = format!("{:x}", Sha256::digest(auth.as_bytes()));
+    let hash = sha256(auth);
     let row: Option<(Uuid, Uuid, String)> = sqlx::query_as(
         "UPDATE streambot_instances SET last_seen_at=NOW() WHERE token_hash=$1 RETURNING streamer_id, id, name"
     )
@@ -249,7 +248,7 @@ pub(crate) async fn websocket_create_instance(state: &AppState, session: &crate:
     let name = name.trim();
     if name.is_empty() { return Err(AppError::BadRequest("name cannot be empty".into())); }
     let token = random_token(32);
-    let hash = format!("{:x}", Sha256::digest(token.as_bytes()));
+    let hash = sha256(&token);
     let instance_id = Uuid::new_v4();
     sqlx::query("INSERT INTO streambot_instances (id, streamer_id, name, token_hash) VALUES ($1,$2,$3,$4)")
         .bind(instance_id).bind(streamer_id).bind(name).bind(hash).execute(&state.db).await?;

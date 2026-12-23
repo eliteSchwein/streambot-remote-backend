@@ -3,7 +3,7 @@
 FROM rust:alpine AS builder
 WORKDIR /app
 
-# ring (used by rustls) compiles C code; musl-dev provides the libc headers.
+# aws-lc-rs (used by rustls) compiles C code; musl-dev provides the libc headers.
 RUN apk add --no-cache musl-dev
 
 # Keep dependency metadata in its own layer when a lockfile exists.
