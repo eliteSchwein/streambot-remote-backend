@@ -33,6 +33,10 @@ pub(super) const STARTUP_METHOD: &str = "notify_startup_update";
 const REGISTRATION_TTL_SECONDS: u64 = 30;
 const MAX_PIN_ATTEMPTS: i64 = 5;
 
+/// Browsers answer pings on their own, so a silent panel (sleeping laptop, lost network) is gone.
+const PANEL_PING_INTERVAL: Duration = Duration::from_secs(20);
+const PANEL_TIMEOUT: Duration = Duration::from_secs(60);
+
 #[derive(Debug, Serialize, Deserialize)]
 pub struct RegistrationRequest {
     pub name: String,
@@ -327,6 +331,7 @@ async fn handle_instance_socket(
         .entry(twitch_user_id.clone())
         .or_default()
         .push(tx);
+    publish_connected_moderators(&state, instance_id).await;
 
     tracing::info!(%instance_id, twitch_user_id=%twitch_user_id, "instance panel websocket connected");
 
@@ -335,6 +340,7 @@ async fn handle_instance_socket(
         "scope":"instance",
         "instance_id":instance_id
     }).to_string().into())).await.is_err() {
+        drop(rx);
         remove_instance_connection(&state, instance_id, &twitch_user_id).await;
         return;
     }
@@ -377,12 +383,18 @@ async fn handle_instance_socket(
     // Every instance websocket owns its own Tokio send task/queue. A slow or noisy
     // instance therefore cannot block another instance's frontend updates.
     let send_task = tokio::spawn(async move {
-        while let Some(text) = rx.recv().await {
-            if sender.send(Message::Text(text.into())).await.is_err() { break; }
+        let mut ping = tokio::time::interval(PANEL_PING_INTERVAL);
+        ping.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        loop {
+            let message = tokio::select! {
+                text = rx.recv() => match text { Some(text) => Message::Text(text.into()), None => break },
+                _ = ping.tick() => Message::Ping(Vec::new().into()),
+            };
+            if sender.send(message).await.is_err() { break; }
         }
     });
 
-    while let Some(message) = receiver.next().await {
+    while let Ok(Some(message)) = tokio::time::timeout(PANEL_TIMEOUT, receiver.next()).await {
         match message {
             Ok(Message::Text(text)) => {
                 match handle_instance_message(&state, &session, instance_id, text.as_str()).await {
@@ -404,7 +416,9 @@ async fn handle_instance_socket(
         }
     }
 
+    // Wait for the task: only then its queue is closed and the connection can be removed.
     send_task.abort();
+    let _ = send_task.await;
     remove_instance_connection(&state, instance_id, &twitch_user_id).await;
     tracing::info!(%instance_id, twitch_user_id=%twitch_user_id, "instance panel websocket disconnected");
 }
@@ -776,18 +790,59 @@ async fn notify_instance_user(state: &AppState, instance_id: Uuid, twitch_user_i
 
 async fn cleanup_instance_connections(state: &AppState, instance_id: Uuid) {
     let mut connections = state.instance_connections.write().await;
-    let remove_instance = if let Some(users) = connections.get_mut(&instance_id) {
-        users.retain(|_, list| {
-            list.retain(|sender| !sender.is_closed());
-            !list.is_empty()
-        });
-        users.is_empty()
-    } else {
-        false
-    };
-    if remove_instance {
+    let Some(users) = connections.get_mut(&instance_id) else { return };
+    let before = users.len();
+    users.retain(|_, list| {
+        list.retain(|sender| !sender.is_closed());
+        !list.is_empty()
+    });
+    let user_left = users.len() != before;
+    if users.is_empty() {
         connections.remove(&instance_id);
     }
+    drop(connections);
+    if user_left { publish_connected_moderators(state, instance_id).await; }
+}
+
+/// Tells the Streambot which moderators have its panel open. Older Streambots ignore the message.
+async fn publish_connected_moderators(state: &AppState, instance_id: Uuid) {
+    let Some(streambot) = state.streambot_connections.read().await.get(&instance_id).cloned() else { return };
+    let moderators = match load_moderator_map(state, instance_id).await {
+        Ok(moderators) => moderators,
+        Err(error) => {
+            tracing::warn!(%instance_id, error = ?error, "failed to load moderators for the panel presence");
+            return;
+        }
+    };
+    // Queue while holding the lock, so a later join or leave cannot be overtaken by this list.
+    let connections = state.instance_connections.read().await;
+    let connected = connections.get(&instance_id).map(|users| users.keys().map(String::as_str).collect::<Vec<_>>()).unwrap_or_default();
+    let message = json!({
+        "type":"notify_cloud_moderators",
+        "moderators":connected_moderators(&moderators, &connected)
+    });
+    if streambot.try_send(Message::Text(message.to_string().into())).is_err() {
+        tracing::warn!(%instance_id, "failed to queue the panel presence for the Streambot");
+    }
+}
+
+/// The moderators among the connected users, sorted by name. The owner is not in the map.
+fn connected_moderators(moderators: &Value, connected: &[&str]) -> Vec<Value> {
+    let text = |item: &Value, keys: &[&str]| keys.iter().find_map(|key| item.get(*key).and_then(Value::as_str)).unwrap_or_default().to_owned();
+    let entries: Vec<(String, &Value)> = match moderators {
+        Value::Array(items) => items.iter().map(|item| (String::new(), item)).collect(),
+        Value::Object(map) => map.iter().map(|(key, item)| (key.clone(), item)).collect(),
+        _ => Vec::new(),
+    };
+    let mut result: Vec<(String, Value)> = entries.into_iter().filter_map(|(key, item)| {
+        let id = Some(text(item, &["twitch_user_id", "user_id", "id"])).filter(|id| !id.is_empty()).unwrap_or(key);
+        if !connected.contains(&id.as_str()) { return None; }
+        let login = text(item, &["login", "name"]);
+        let name = [text(item, &["display_name", "displayName"]), login.clone(), id.clone()].into_iter().find(|name| !name.is_empty())?;
+        Some((name.to_lowercase(), json!({"twitch_user_id":id,"login":login,"display_name":name})))
+    }).collect();
+    result.sort_by(|a, b| a.0.cmp(&b.0));
+    result.into_iter().map(|(_, moderator)| moderator).collect()
 }
 
 async fn remove_instance_connection(state: &AppState, instance_id: Uuid, twitch_user_id: &str) {
@@ -806,6 +861,8 @@ async fn remove_instance_connection(state: &AppState, instance_id: Uuid, twitch_
     if remove_instance {
         connections.remove(&instance_id);
     }
+    drop(connections);
+    publish_connected_moderators(state, instance_id).await;
 }
 
 async fn revoke_instance_user(state: &AppState, instance_id: Uuid, twitch_user_id: &str) {
@@ -823,6 +880,8 @@ async fn revoke_instance_user(state: &AppState, instance_id: Uuid, twitch_user_i
     if remove_instance {
         connections.remove(&instance_id);
     }
+    drop(connections);
+    publish_connected_moderators(state, instance_id).await;
 }
 
 fn moderator_ids(value: &Value) -> Vec<String> {
@@ -904,6 +963,8 @@ async fn handle_socket(
             }
         }
     });
+
+    publish_connected_moderators(&state, instance_id).await;
 
     let mut heartbeat = tokio::time::interval(Duration::from_secs(HEARTBEAT_INTERVAL_SECONDS));
     heartbeat.set_missed_tick_behavior(MissedTickBehavior::Delay);
@@ -2031,4 +2092,34 @@ fn bearer_token(headers: &HeaderMap) -> Option<String> {
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.strip_prefix("Bearer "))
         .map(str::to_owned)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_connected_moderators_are_listed() {
+        let list = json!([
+            {"twitch_user_id":"1","login":"zoe","display_name":"Zoe"},
+            {"twitch_user_id":"2","login":"adam","display_name":"adam"},
+            {"twitch_user_id":"3","login":"away","display_name":"Away"}
+        ]);
+        // 99 is the owner: connected, but not a moderator.
+        assert_eq!(connected_moderators(&list, &["99", "1", "2"]), [
+            json!({"twitch_user_id":"2","login":"adam","display_name":"adam"}),
+            json!({"twitch_user_id":"1","login":"zoe","display_name":"Zoe"}),
+        ]);
+        assert!(connected_moderators(&list, &[]).is_empty());
+        assert!(connected_moderators(&Value::Null, &["1"]).is_empty());
+    }
+
+    #[test]
+    fn moderators_keyed_by_id_and_missing_names_work() {
+        let map = json!({"5":{"login":"kim"},"6":{}});
+        assert_eq!(connected_moderators(&map, &["5", "6"]), [
+            json!({"twitch_user_id":"6","login":"","display_name":"6"}),
+            json!({"twitch_user_id":"5","login":"kim","display_name":"kim"}),
+        ]);
+    }
 }

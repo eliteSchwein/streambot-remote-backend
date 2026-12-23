@@ -160,6 +160,13 @@ The cloud sends actions back through the same socket as:
 }
 ```
 
+While moderators have the instance panel open, the cloud lists them (without the owner). The full
+list is sent when the Streambot connects and whenever someone joins or leaves:
+
+```json
+{"type":"notify_cloud_moderators","moderators":[{"twitch_user_id":"123","login":"some_mod","display_name":"Some Mod"}]}
+```
+
 ### Mod-panel API
 
 All routes use the cloud `/auth/login` session cookie.
