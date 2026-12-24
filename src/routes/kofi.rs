@@ -1,4 +1,7 @@
-use std::{collections::HashMap, net::{IpAddr, Ipv4Addr, Ipv6Addr}};
+use std::{
+    collections::HashMap,
+    net::{IpAddr, Ipv4Addr, Ipv6Addr},
+};
 
 use axum::{
     Form, Json,
@@ -8,12 +11,7 @@ use serde_json::{Value, json};
 use url::Url;
 use uuid::Uuid;
 
-use crate::{
-    error::AppError,
-    routes::streambot::sha256,
-    session::Session,
-    state::AppState,
-};
+use crate::{error::AppError, routes::streambot::sha256, session::Session, state::AppState};
 
 const MAX_RELAY_URLS: usize = 10;
 const MAX_RELAY_URL_LEN: usize = 2048;
@@ -68,34 +66,52 @@ fn is_forbidden_literal_ip(ip: IpAddr) -> bool {
 }
 
 fn normalize_relay_urls(value: Option<&Value>) -> Result<Vec<String>, AppError> {
-    let Some(value) = value else { return Ok(Vec::new()); };
+    let Some(value) = value else {
+        return Ok(Vec::new());
+    };
     let Some(items) = value.as_array() else {
         return Err(AppError::BadRequest("relay_urls must be an array".into()));
     };
     if items.len() > MAX_RELAY_URLS {
-        return Err(AppError::BadRequest(format!("at most {MAX_RELAY_URLS} relay URLs are allowed")));
+        return Err(AppError::BadRequest(format!(
+            "at most {MAX_RELAY_URLS} relay URLs are allowed"
+        )));
     }
 
     let mut output = Vec::new();
     for item in items {
-        let raw = item.as_str().ok_or_else(|| AppError::BadRequest("relay_urls must contain strings".into()))?.trim();
+        let raw = item
+            .as_str()
+            .ok_or_else(|| AppError::BadRequest("relay_urls must contain strings".into()))?
+            .trim();
         if raw.is_empty() || raw.len() > MAX_RELAY_URL_LEN {
-            return Err(AppError::BadRequest("relay URL is empty or too long".into()));
+            return Err(AppError::BadRequest(
+                "relay URL is empty or too long".into(),
+            ));
         }
-        let parsed = Url::parse(raw).map_err(|_| AppError::BadRequest("relay URL is invalid".into()))?;
+        let parsed =
+            Url::parse(raw).map_err(|_| AppError::BadRequest("relay URL is invalid".into()))?;
         if parsed.scheme() != "http" && parsed.scheme() != "https" {
-            return Err(AppError::BadRequest("relay URLs must use http or https".into()));
+            return Err(AppError::BadRequest(
+                "relay URLs must use http or https".into(),
+            ));
         }
         if !parsed.username().is_empty() || parsed.password().is_some() {
-            return Err(AppError::BadRequest("relay URLs must not contain credentials".into()));
+            return Err(AppError::BadRequest(
+                "relay URLs must not contain credentials".into(),
+            ));
         }
-        let host = parsed.host_str().ok_or_else(|| AppError::BadRequest("relay URL must contain a host".into()))?;
+        let host = parsed
+            .host_str()
+            .ok_or_else(|| AppError::BadRequest("relay URL must contain a host".into()))?;
         if host.eq_ignore_ascii_case("localhost") || host.ends_with(".localhost") {
             return Err(AppError::BadRequest("relay URL host is not allowed".into()));
         }
         if let Ok(ip) = host.parse::<IpAddr>() {
             if is_forbidden_literal_ip(ip) {
-                return Err(AppError::BadRequest("relay URL may not target a private/local address".into()));
+                return Err(AppError::BadRequest(
+                    "relay URL may not target a private/local address".into(),
+                ));
             }
         }
         output.push(parsed.to_string());
@@ -156,7 +172,7 @@ async fn relay_event(url: String, payload: Value) {
                         body
                     }
                 }
-                Err(error) => format!("<failed to read response body: {error}>")
+                Err(error) => format!("<failed to read response body: {error}>"),
             };
 
             tracing::warn!(
@@ -230,14 +246,19 @@ pub(crate) async fn websocket_kofi_settings(
     .fetch_all(&state.db)
     .await?;
 
-    let result = rows.into_iter().map(|row| json!({
-        "streamer_id": row.streamer_id,
-        "webhook_id": row.webhook_id,
-        "webhook_url": webhook_url(state, row.webhook_id),
-        "configured": !row.verification_token_hash.is_empty(),
-        "verification_token_configured": !row.verification_token_hash.is_empty(),
-        "relay_urls": row.relay_urls,
-    })).collect::<Vec<_>>();
+    let result = rows
+        .into_iter()
+        .map(|row| {
+            json!({
+                "streamer_id": row.streamer_id,
+                "webhook_id": row.webhook_id,
+                "webhook_url": webhook_url(state, row.webhook_id),
+                "configured": !row.verification_token_hash.is_empty(),
+                "verification_token_configured": !row.verification_token_hash.is_empty(),
+                "relay_urls": row.relay_urls,
+            })
+        })
+        .collect::<Vec<_>>();
 
     Ok(Value::Array(result))
 }
@@ -251,15 +272,15 @@ pub(crate) async fn websocket_save_kofi_settings(
 ) -> Result<Value, AppError> {
     require_owner(session, streamer_id)?;
 
-    let instance_count: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM streambot_instances WHERE streamer_id=$1"
-    )
-    .bind(streamer_id)
-    .fetch_one(&state.db)
-    .await?;
+    let instance_count: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM streambot_instances WHERE streamer_id=$1")
+            .bind(streamer_id)
+            .fetch_one(&state.db)
+            .await?;
     if instance_count < 1 {
         return Err(AppError::BadRequest(
-            "Ko-fi can only be configured after at least one streamer-owned instance is linked".into()
+            "Ko-fi can only be configured after at least one streamer-owned instance is linked"
+                .into(),
         ));
     }
 
@@ -272,20 +293,27 @@ pub(crate) async fn websocket_save_kofi_settings(
 
     let token_hash = match verification_token.map(str::trim).filter(|v| !v.is_empty()) {
         Some(token) => hash_token(token),
-        None => existing.as_ref()
+        None => existing
+            .as_ref()
             .map(|(_, hash, _)| hash.clone())
             .filter(|hash| !hash.is_empty())
-            .ok_or_else(|| AppError::BadRequest("verification_token is required when enabling Ko-fi".into()))?,
+            .ok_or_else(|| {
+                AppError::BadRequest("verification_token is required when enabling Ko-fi".into())
+            })?,
     };
 
     let relays = match relay_urls {
         Some(value) => normalize_relay_urls(Some(value))?,
-        None => existing.as_ref()
+        None => existing
+            .as_ref()
             .and_then(|(_, _, value)| serde_json::from_value::<Vec<String>>(value.clone()).ok())
             .unwrap_or_default(),
     };
     let relay_json = serde_json::to_value(&relays).map_err(|e| AppError::Internal(e.into()))?;
-    let webhook_id = existing.as_ref().map(|(id, _, _)| *id).unwrap_or_else(Uuid::new_v4);
+    let webhook_id = existing
+        .as_ref()
+        .map(|(id, _, _)| *id)
+        .unwrap_or_else(Uuid::new_v4);
 
     sqlx::query(
         r#"
@@ -335,7 +363,8 @@ pub async fn webhook(
     Path(webhook_id): Path<Uuid>,
     Form(form): Form<HashMap<String, String>>,
 ) -> Result<Json<Value>, AppError> {
-    let data = form.get("data")
+    let data = form
+        .get("data")
         .ok_or_else(|| AppError::BadRequest("missing Ko-fi data form field".into()))?;
     let payload: Value = serde_json::from_str(data)
         .map_err(|_| AppError::BadRequest("Ko-fi data field is not valid JSON".into()))?;
@@ -356,7 +385,9 @@ pub async fn webhook(
         return Err(AppError::Forbidden);
     }
 
-    let supplied_token = payload.get("verification_token").and_then(|v| v.as_str())
+    let supplied_token = payload
+        .get("verification_token")
+        .and_then(|v| v.as_str())
         .ok_or(AppError::Forbidden)?;
     if hash_token(supplied_token) != row.verification_token_hash {
         tracing::warn!(%webhook_id, %row.streamer_id, "rejected Ko-fi webhook with invalid verification token");
@@ -371,7 +402,11 @@ pub async fn webhook(
         obj.remove("verification_token");
     }
 
-    let message_id = sanitized.get("message_id").and_then(|v| v.as_str()).unwrap_or("").trim();
+    let message_id = sanitized
+        .get("message_id")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim();
     if !message_id.is_empty() {
         let mut conn = state.valkey.get_multiplexed_async_connection().await?;
         let key = format!("kofi:{}:message:{}", row.streamer_id, message_id);
@@ -390,7 +425,7 @@ pub async fn webhook(
     }
 
     let instance_ids: Vec<Uuid> = sqlx::query_scalar(
-        "SELECT id FROM streambot_instances WHERE streamer_id=$1 ORDER BY created_at"
+        "SELECT id FROM streambot_instances WHERE streamer_id=$1 ORDER BY created_at",
     )
     .bind(row.streamer_id)
     .fetch_all(&state.db)
@@ -400,7 +435,9 @@ pub async fn webhook(
     // Acknowledge stale Ko-fi deliveries instead of triggering Ko-fi retries forever.
     if instance_ids.is_empty() {
         tracing::warn!(%row.streamer_id, "received Ko-fi webhook but streamer has no linked instances");
-        return Ok(Json(json!({"ok":true,"delivered_instances":0,"stale":true})));
+        return Ok(Json(
+            json!({"ok":true,"delivered_instances":0,"stale":true}),
+        ));
     }
 
     let event = json!({
@@ -413,13 +450,23 @@ pub async fn webhook(
 
     let instance_senders = {
         let senders = state.streambot_connections.read().await;
-        instance_ids.iter()
-            .filter_map(|instance_id| senders.get(instance_id).cloned().map(|sender| (*instance_id, sender)))
+        instance_ids
+            .iter()
+            .filter_map(|instance_id| {
+                senders
+                    .get(instance_id)
+                    .cloned()
+                    .map(|sender| (*instance_id, sender))
+            })
             .collect::<Vec<_>>()
     };
     let mut delivered_instances = 0usize;
     for (_instance_id, sender) in instance_senders {
-        if sender.send(axum::extract::ws::Message::Text(text.clone().into())).await.is_ok() {
+        if sender
+            .send(axum::extract::ws::Message::Text(text.clone().into()))
+            .await
+            .is_ok()
+        {
             delivered_instances += 1;
         }
     }

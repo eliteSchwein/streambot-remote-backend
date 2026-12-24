@@ -23,7 +23,11 @@ pub fn random_token(bytes: usize) -> String {
 }
 
 pub fn random_state() -> String {
-    rand::rng().sample_iter(&Alphanumeric).take(48).map(char::from).collect()
+    rand::rng()
+        .sample_iter(&Alphanumeric)
+        .take(48)
+        .map(char::from)
+        .collect()
 }
 
 pub async fn create_session(state: &AppState, session: &Session) -> Result<String, AppError> {
@@ -31,12 +35,15 @@ pub async fn create_session(state: &AppState, session: &Session) -> Result<Strin
     let key = format!("session:{token}");
     let mut conn = state.valkey.get_multiplexed_async_connection().await?;
     let payload = serde_json::to_string(session).map_err(|e| AppError::Internal(e.into()))?;
-    let _: () = conn.set_ex(key, payload, state.config.session_ttl_seconds).await?;
+    let _: () = conn
+        .set_ex(key, payload, state.config.session_ttl_seconds)
+        .await?;
     Ok(token)
 }
 
 pub async fn get_session(state: &AppState, headers: &HeaderMap) -> Result<Session, AppError> {
-    let token = cookie_value(headers, &state.config.session_cookie_name).ok_or(AppError::Unauthorized)?;
+    let token =
+        cookie_value(headers, &state.config.session_cookie_name).ok_or(AppError::Unauthorized)?;
     let mut conn = state.valkey.get_multiplexed_async_connection().await?;
     let payload: Option<String> = conn.get(format!("session:{token}")).await?;
     let payload = payload.ok_or(AppError::Unauthorized)?;

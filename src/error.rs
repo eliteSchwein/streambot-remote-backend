@@ -1,4 +1,8 @@
-use axum::{Json, http::StatusCode, response::{IntoResponse, Response}};
+use axum::{
+    Json,
+    http::StatusCode,
+    response::{IntoResponse, Response},
+};
 use serde_json::json;
 
 #[derive(thiserror::Error, Debug)]
@@ -24,7 +28,10 @@ impl IntoResponse for AppError {
             Self::BadRequest(_) => (StatusCode::BAD_REQUEST, self.to_string()),
             Self::Internal(err) => {
                 tracing::error!(error = ?err, "request failed");
-                (StatusCode::INTERNAL_SERVER_ERROR, "internal server error".into())
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "internal server error".into(),
+                )
             }
         };
         (status, Json(json!({"error": message}))).into_response()
@@ -32,11 +39,17 @@ impl IntoResponse for AppError {
 }
 
 impl From<sqlx::Error> for AppError {
-    fn from(value: sqlx::Error) -> Self { Self::Internal(value.into()) }
+    fn from(value: sqlx::Error) -> Self {
+        Self::Internal(value.into())
+    }
 }
 impl From<redis::RedisError> for AppError {
-    fn from(value: redis::RedisError) -> Self { Self::Internal(value.into()) }
+    fn from(value: redis::RedisError) -> Self {
+        Self::Internal(value.into())
+    }
 }
 impl From<reqwest::Error> for AppError {
-    fn from(value: reqwest::Error) -> Self { Self::Internal(value.into()) }
+    fn from(value: reqwest::Error) -> Self {
+        Self::Internal(value.into())
+    }
 }

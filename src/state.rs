@@ -1,7 +1,7 @@
 use std::{collections::HashMap, sync::Arc};
 
-use sqlx::PgPool;
 use axum::extract::ws::Message;
+use sqlx::PgPool;
 use tokio::sync::{RwLock, mpsc};
 use uuid::Uuid;
 
@@ -17,5 +17,6 @@ pub struct AppState {
     pub http: reqwest::Client,
     pub streambot_connections: Arc<RwLock<HashMap<Uuid, mpsc::Sender<Message>>>>,
     pub user_connections: Arc<RwLock<HashMap<String, Vec<mpsc::Sender<String>>>>>,
-    pub instance_connections: Arc<RwLock<HashMap<Uuid, HashMap<String, Vec<mpsc::Sender<String>>>>>>,
+    pub instance_connections:
+        Arc<RwLock<HashMap<Uuid, HashMap<String, Vec<mpsc::Sender<String>>>>>>,
 }

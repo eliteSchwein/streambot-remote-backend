@@ -3,7 +3,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use uuid::Uuid;
 
-use crate::{error::AppError, models::StreamerSummary, routes::streambot::sha256, session::random_token, state::AppState};
+use crate::{
+    error::AppError, models::StreamerSummary, routes::streambot::sha256, session::random_token,
+    state::AppState,
+};
 
 #[derive(Serialize)]
 pub struct InstanceAuthResponse {
@@ -64,14 +67,20 @@ pub async fn instance_auth(
     let (streamer_id, instance_id, name) = authenticate_instance(&state, &headers).await?;
 
     tracing::info!(streamer_id = %streamer_id, instance_id = %instance_id, name = %name, "Streambot instance authenticated");
-    Ok(Json(InstanceAuthResponse { streamer_id, instance_id, name }))
+    Ok(Json(InstanceAuthResponse {
+        streamer_id,
+        instance_id,
+        name,
+    }))
 }
 
 fn normalize_refresh_type(value: &str) -> Result<&'static str, AppError> {
     match value.trim().to_ascii_lowercase().as_str() {
         "control" | "bot" => Ok("control"),
         "message" | "message_bot" | "message-bot" => Ok("message"),
-        _ => Err(AppError::BadRequest("type must be control or message".into())),
+        _ => Err(AppError::BadRequest(
+            "type must be control or message".into(),
+        )),
     }
 }
 
@@ -92,10 +101,7 @@ async fn refresh_twitch_token(
         .await
         .map_err(AppError::Internal)?;
 
-    tracing::info!(
-        auth_type = auth_type,
-        "refreshed Twitch access token"
-    );
+    tracing::info!(auth_type = auth_type, "refreshed Twitch access token");
 
     Ok(Json(TwitchRefreshResponse {
         client_id: state.config.twitch_client_id.clone(),
@@ -133,30 +139,42 @@ pub async fn twitch_refresh(
     refresh_twitch_token(state, auth_type, body).await
 }
 
-
-
 fn require_owner(session: &crate::session::Session, streamer_id: Uuid) -> Result<(), AppError> {
-    if session.owner_streamer_ids.contains(&streamer_id) { Ok(()) } else { Err(AppError::Forbidden) }
+    if session.owner_streamer_ids.contains(&streamer_id) {
+        Ok(())
+    } else {
+        Err(AppError::Forbidden)
+    }
 }
 
 pub(crate) fn normalize_language(value: &str) -> Result<String, AppError> {
     let language = value.trim().to_lowercase();
     if language.is_empty() || language.len() > 16 {
-        return Err(AppError::BadRequest("language must be between 1 and 16 characters".into()));
+        return Err(AppError::BadRequest(
+            "language must be between 1 and 16 characters".into(),
+        ));
     }
-    if !language.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
-        return Err(AppError::BadRequest("language must be a language tag such as en, de, or de-de".into()));
+    if !language
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '-')
+    {
+        return Err(AppError::BadRequest(
+            "language must be a language tag such as en, de, or de-de".into(),
+        ));
     }
     Ok(language)
 }
 
-pub(crate) async fn websocket_me(state: &AppState, session: &crate::session::Session) -> Result<serde_json::Value, AppError> {
+pub(crate) async fn websocket_me(
+    state: &AppState,
+    session: &crate::session::Session,
+) -> Result<serde_json::Value, AppError> {
     let language: String = sqlx::query_scalar(
-        "SELECT COALESCE((SELECT language FROM user_settings WHERE twitch_user_id=$1), 'en')"
+        "SELECT COALESCE((SELECT language FROM user_settings WHERE twitch_user_id=$1), 'en')",
     )
-        .bind(&session.twitch_user_id)
-        .fetch_one(&state.db)
-        .await?;
+    .bind(&session.twitch_user_id)
+    .fetch_one(&state.db)
+    .await?;
     Ok(serde_json::json!({
         "twitch_user_id": session.twitch_user_id,
         "login": session.login,
@@ -167,14 +185,18 @@ pub(crate) async fn websocket_me(state: &AppState, session: &crate::session::Ses
     }))
 }
 
-pub(crate) async fn websocket_user_settings(state: &AppState, session: &crate::session::Session) -> Result<serde_json::Value, AppError> {
+pub(crate) async fn websocket_user_settings(
+    state: &AppState,
+    session: &crate::session::Session,
+) -> Result<serde_json::Value, AppError> {
     let row: Option<(String, Value)> = sqlx::query_as(
-        "SELECT language, dashboard_layouts FROM user_settings WHERE twitch_user_id=$1"
+        "SELECT language, dashboard_layouts FROM user_settings WHERE twitch_user_id=$1",
     )
-        .bind(&session.twitch_user_id)
-        .fetch_optional(&state.db)
-        .await?;
-    let (language, dashboard_layouts) = row.unwrap_or_else(|| ("en".to_string(), serde_json::json!({})));
+    .bind(&session.twitch_user_id)
+    .fetch_optional(&state.db)
+    .await?;
+    let (language, dashboard_layouts) =
+        row.unwrap_or_else(|| ("en".to_string(), serde_json::json!({})));
     Ok(serde_json::json!({
         "language": language,
         "dashboard_layouts": dashboard_layouts,
@@ -188,7 +210,9 @@ pub(crate) async fn websocket_update_user_settings(
     dashboard_layouts: Option<&Value>,
 ) -> Result<serde_json::Value, AppError> {
     if language.is_none() && dashboard_layouts.is_none() {
-        return Err(AppError::BadRequest("at least one setting is required".into()));
+        return Err(AppError::BadRequest(
+            "at least one setting is required".into(),
+        ));
     }
 
     let language = match language {
@@ -198,7 +222,9 @@ pub(crate) async fn websocket_update_user_settings(
 
     if let Some(layouts) = dashboard_layouts {
         if !layouts.is_object() {
-            return Err(AppError::BadRequest("dashboard_layouts must be a JSON object".into()));
+            return Err(AppError::BadRequest(
+                "dashboard_layouts must be a JSON object".into(),
+            ));
         }
     }
 
@@ -212,11 +238,11 @@ pub(crate) async fn websocket_update_user_settings(
             updated_at = NOW()
         "#,
     )
-        .bind(&session.twitch_user_id)
-        .bind(language.as_deref())
-        .bind(dashboard_layouts.cloned())
-        .execute(&state.db)
-        .await?;
+    .bind(&session.twitch_user_id)
+    .bind(language.as_deref())
+    .bind(dashboard_layouts.cloned())
+    .execute(&state.db)
+    .await?;
 
     tracing::info!(
         twitch_user_id=%session.twitch_user_id,
@@ -228,8 +254,13 @@ pub(crate) async fn websocket_update_user_settings(
     websocket_user_settings(state, session).await
 }
 
-pub(crate) async fn websocket_streamers(state: &AppState, session: &crate::session::Session) -> Result<serde_json::Value, AppError> {
-    if session.streamer_ids.is_empty() { return Ok(serde_json::json!([])); }
+pub(crate) async fn websocket_streamers(
+    state: &AppState,
+    session: &crate::session::Session,
+) -> Result<serde_json::Value, AppError> {
+    if session.streamer_ids.is_empty() {
+        return Ok(serde_json::json!([]));
+    }
     let rows = sqlx::query_as::<_, StreamerSummary>(r#"
         SELECT s.id, s.login, s.display_name, s.profile_image_url,
                FALSE AS bot_connected,
@@ -242,16 +273,29 @@ pub(crate) async fn websocket_streamers(state: &AppState, session: &crate::sessi
     Ok(serde_json::to_value(rows).map_err(|e| AppError::Internal(e.into()))?)
 }
 
-
-pub(crate) async fn websocket_create_instance(state: &AppState, session: &crate::session::Session, streamer_id: Uuid, name: &str) -> Result<serde_json::Value, AppError> {
+pub(crate) async fn websocket_create_instance(
+    state: &AppState,
+    session: &crate::session::Session,
+    streamer_id: Uuid,
+    name: &str,
+) -> Result<serde_json::Value, AppError> {
     require_owner(session, streamer_id)?;
     let name = name.trim();
-    if name.is_empty() { return Err(AppError::BadRequest("name cannot be empty".into())); }
+    if name.is_empty() {
+        return Err(AppError::BadRequest("name cannot be empty".into()));
+    }
     let token = random_token(32);
     let hash = sha256(&token);
     let instance_id = Uuid::new_v4();
-    sqlx::query("INSERT INTO streambot_instances (id, streamer_id, name, token_hash) VALUES ($1,$2,$3,$4)")
-        .bind(instance_id).bind(streamer_id).bind(name).bind(hash).execute(&state.db).await?;
+    sqlx::query(
+        "INSERT INTO streambot_instances (id, streamer_id, name, token_hash) VALUES ($1,$2,$3,$4)",
+    )
+    .bind(instance_id)
+    .bind(streamer_id)
+    .bind(name)
+    .bind(hash)
+    .execute(&state.db)
+    .await?;
     Ok(serde_json::json!({"id":instance_id,"name":name,"token":token,"streamer_id":streamer_id}))
 }
 
@@ -260,13 +304,12 @@ pub(crate) async fn websocket_delete_instance(
     session: &crate::session::Session,
     instance_id: Uuid,
 ) -> Result<Uuid, AppError> {
-    let streamer_id: Uuid = sqlx::query_scalar(
-        "SELECT streamer_id FROM streambot_instances WHERE id=$1"
-    )
-        .bind(instance_id)
-        .fetch_optional(&state.db)
-        .await?
-        .ok_or(AppError::NotFound)?;
+    let streamer_id: Uuid =
+        sqlx::query_scalar("SELECT streamer_id FROM streambot_instances WHERE id=$1")
+            .bind(instance_id)
+            .fetch_optional(&state.db)
+            .await?
+            .ok_or(AppError::NotFound)?;
 
     // Only the owner of the streamer that owns this instance may delete it.
     // Moderator access to the instance is intentionally not sufficient.

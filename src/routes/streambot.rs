@@ -1,29 +1,44 @@
-
 use axum::{
     Json,
-    extract::{Path as AxumPath, Query, State, WebSocketUpgrade, ws::{Message, WebSocket}},
+    extract::{
+        Path as AxumPath, Query, State, WebSocketUpgrade,
+        ws::{Message, WebSocket},
+    },
     http::HeaderMap,
     response::IntoResponse,
 };
+use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
+use data_encoding::HEXLOWER;
 use futures_util::{SinkExt, StreamExt};
 use rand::RngExt;
 use redis::AsyncCommands;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
-use data_encoding::HEXLOWER;
 use sha2::{Digest, Sha256};
-use tokio::{sync::mpsc, time::{Duration, Instant, MissedTickBehavior}};
+use tokio::{
+    sync::mpsc,
+    time::{Duration, Instant, MissedTickBehavior},
+};
 use uuid::Uuid;
 
 use crate::{
     error::AppError,
     routes::{
-        api::{websocket_create_instance, websocket_delete_instance, websocket_me, websocket_streamers, websocket_update_user_settings, websocket_user_settings},
-        kofi::{websocket_delete_kofi_settings, websocket_kofi_settings, websocket_save_kofi_settings},
-        mod_panel::{require_access, valid_dashboard_section, websocket_dashboard, websocket_dashboard_action,
-        websocket_instances},
-        webcam::{remove_webcam_camera, start_webcam_stream, stop_all_webcam_streams, stop_webcam_stream, webcam_state_message},
+        api::{
+            websocket_create_instance, websocket_delete_instance, websocket_me,
+            websocket_streamers, websocket_update_user_settings, websocket_user_settings,
+        },
+        kofi::{
+            websocket_delete_kofi_settings, websocket_kofi_settings, websocket_save_kofi_settings,
+        },
+        mod_panel::{
+            require_access, valid_dashboard_section, websocket_dashboard,
+            websocket_dashboard_action, websocket_instances,
+        },
+        webcam::{
+            remove_webcam_camera, start_webcam_stream, stop_all_webcam_streams, stop_webcam_stream,
+            webcam_state_message,
+        },
     },
     session::{Session, get_session, random_token},
     state::AppState,
@@ -66,18 +81,31 @@ pub async fn registration_start(
     Json(body): Json<StartRegistrationRequest>,
 ) -> Result<Json<StartRegistrationResponse>, AppError> {
     let name = body.name.trim();
-    if name.is_empty() { return Err(AppError::BadRequest("name cannot be empty".into())); }
-    let twitch_login = body.twitch_login.trim().trim_start_matches('@').to_lowercase();
-    if twitch_login.is_empty() || !twitch_login.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+    if name.is_empty() {
+        return Err(AppError::BadRequest("name cannot be empty".into()));
+    }
+    let twitch_login = body
+        .twitch_login
+        .trim()
+        .trim_start_matches('@')
+        .to_lowercase();
+    if twitch_login.is_empty()
+        || !twitch_login
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_')
+    {
         return Err(AppError::BadRequest("twitch_login is invalid".into()));
     }
 
     let owner: Option<(Uuid, String, String)> = sqlx::query_as(
-        "SELECT id, twitch_user_id, login FROM streamers WHERE LOWER(login)=LOWER($1)"
-    ).bind(&twitch_login).fetch_optional(&state.db).await?;
-    let (streamer_id, twitch_user_id, canonical_login) = owner.ok_or_else(||
+        "SELECT id, twitch_user_id, login FROM streamers WHERE LOWER(login)=LOWER($1)",
+    )
+    .bind(&twitch_login)
+    .fetch_optional(&state.db)
+    .await?;
+    let (streamer_id, twitch_user_id, canonical_login) = owner.ok_or_else(|| {
         AppError::BadRequest("this Twitch user has not logged into the cloud yet".into())
-    )?;
+    })?;
 
     let pairing_id = Uuid::new_v4();
     let pin = format!("{:06}", rand::rng().random_range(0..1_000_000u32));
@@ -92,22 +120,35 @@ pub async fn registration_start(
 
     let mut conn = state.valkey.get_multiplexed_async_connection().await?;
     let key = format!("streambot_registration:{pairing_id}");
-    let _: () = conn.set_ex(&key, serde_json::to_string(&request).map_err(|e| AppError::Internal(e.into()))?, REGISTRATION_TTL_SECONDS).await?;
+    let _: () = conn
+        .set_ex(
+            &key,
+            serde_json::to_string(&request).map_err(|e| AppError::Internal(e.into()))?,
+            REGISTRATION_TTL_SECONDS,
+        )
+        .await?;
     let user_key = format!("streambot_registration_user:{twitch_user_id}");
     let _: usize = conn.sadd(&user_key, pairing_id.to_string()).await?;
-    let _: bool = conn.expire(&user_key, (REGISTRATION_TTL_SECONDS + 5) as i64).await?;
+    let _: bool = conn
+        .expire(&user_key, (REGISTRATION_TTL_SECONDS + 5) as i64)
+        .await?;
 
-    notify_user(&state, &twitch_user_id, json!({
-        "type": "notify_streambot_registration",
-        "status": "pending",
-        "pairing_id": pairing_id,
-        "name": name,
-        "twitch_login": canonical_login,
-        "pin": pin,
-        "expires_in": REGISTRATION_TTL_SECONDS,
-        "remaining_seconds": REGISTRATION_TTL_SECONDS,
-        "progress": 100,
-    })).await;
+    notify_user(
+        &state,
+        &twitch_user_id,
+        json!({
+            "type": "notify_streambot_registration",
+            "status": "pending",
+            "pairing_id": pairing_id,
+            "name": name,
+            "twitch_login": canonical_login,
+            "pin": pin,
+            "expires_in": REGISTRATION_TTL_SECONDS,
+            "remaining_seconds": REGISTRATION_TTL_SECONDS,
+            "progress": 100,
+        }),
+    )
+    .await;
 
     spawn_registration_countdown(
         state.clone(),
@@ -119,11 +160,18 @@ pub async fn registration_start(
     );
 
     tracing::info!(%pairing_id, name=%name, twitch_login=%twitch_login, "created PIN Streambot registration");
-    Ok(Json(StartRegistrationResponse { pairing_id, twitch_login, expires_in: REGISTRATION_TTL_SECONDS }))
+    Ok(Json(StartRegistrationResponse {
+        pairing_id,
+        twitch_login,
+        expires_in: REGISTRATION_TTL_SECONDS,
+    }))
 }
 
 #[derive(Deserialize)]
-pub struct VerifyRegistrationRequest { pub pairing_id: Uuid, pub pin: String }
+pub struct VerifyRegistrationRequest {
+    pub pairing_id: Uuid,
+    pub pin: String,
+}
 
 #[derive(Serialize)]
 pub struct VerifyRegistrationResponse {
@@ -140,15 +188,24 @@ pub async fn registration_verify(
     let mut conn = state.valkey.get_multiplexed_async_connection().await?;
     let key = format!("streambot_registration:{}", body.pairing_id);
     let raw: Option<String> = conn.get(&key).await?;
-    let request: RegistrationRequest = serde_json::from_str(&raw.ok_or_else(|| AppError::BadRequest("registration expired or does not exist".into()))?)
+    let request: RegistrationRequest =
+        serde_json::from_str(&raw.ok_or_else(|| {
+            AppError::BadRequest("registration expired or does not exist".into())
+        })?)
         .map_err(|e| AppError::Internal(e.into()))?;
 
     let attempts_key = format!("streambot_registration_attempts:{}", body.pairing_id);
     let attempts: i64 = conn.incr(&attempts_key, 1).await?;
-    if attempts == 1 { let _: bool = conn.expire(&attempts_key, REGISTRATION_TTL_SECONDS as i64).await?; }
+    if attempts == 1 {
+        let _: bool = conn
+            .expire(&attempts_key, REGISTRATION_TTL_SECONDS as i64)
+            .await?;
+    }
     if attempts > MAX_PIN_ATTEMPTS {
         let _: () = conn.del(&key).await?;
-        return Err(AppError::BadRequest("too many invalid PIN attempts; start registration again".into()));
+        return Err(AppError::BadRequest(
+            "too many invalid PIN attempts; start registration again".into(),
+        ));
     }
     if sha256(body.pin.trim()) != request.pin_hash {
         tracing::warn!(pairing_id=%body.pairing_id, attempts, "Streambot registration PIN rejected");
@@ -158,45 +215,85 @@ pub async fn registration_verify(
     let token = random_token(32);
     let token_hash = sha256(&token);
     let instance_id = Uuid::new_v4();
-    sqlx::query("INSERT INTO streambot_instances (id, streamer_id, name, token_hash) VALUES ($1,$2,$3,$4)")
-        .bind(instance_id).bind(request.streamer_id).bind(&request.name).bind(token_hash).execute(&state.db).await?;
+    sqlx::query(
+        "INSERT INTO streambot_instances (id, streamer_id, name, token_hash) VALUES ($1,$2,$3,$4)",
+    )
+    .bind(instance_id)
+    .bind(request.streamer_id)
+    .bind(&request.name)
+    .bind(token_hash)
+    .execute(&state.db)
+    .await?;
 
     let _: () = conn.del(&key).await?;
     let _: () = conn.del(&attempts_key).await?;
     let user_key = format!("streambot_registration_user:{}", request.twitch_user_id);
     let _: usize = conn.srem(&user_key, body.pairing_id.to_string()).await?;
 
-    notify_user(&state, &request.twitch_user_id, json!({
-        "type": "notify_streambot_registration",
-        "status": "completed",
-        "pairing_id": body.pairing_id,
-        "instance_id": instance_id,
-        "streamer_id": request.streamer_id,
-        "name": request.name,
-    })).await;
-    notify_user(&state, &request.twitch_user_id, json!({
-        "type":"notify_instance_created",
-        "instance": {
-            "id":instance_id,
-            "streamer_id":request.streamer_id,
-            "name":request.name,
-            "online":false
-        }
-    })).await;
+    notify_user(
+        &state,
+        &request.twitch_user_id,
+        json!({
+            "type": "notify_streambot_registration",
+            "status": "completed",
+            "pairing_id": body.pairing_id,
+            "instance_id": instance_id,
+            "streamer_id": request.streamer_id,
+            "name": request.name,
+        }),
+    )
+    .await;
+    notify_user(
+        &state,
+        &request.twitch_user_id,
+        json!({
+            "type":"notify_instance_created",
+            "instance": {
+                "id":instance_id,
+                "streamer_id":request.streamer_id,
+                "name":request.name,
+                "online":false
+            }
+        }),
+    )
+    .await;
 
     tracing::info!(pairing_id=%body.pairing_id, %instance_id, streamer_id=%request.streamer_id, "Streambot registration completed by PIN");
-    Ok(Json(VerifyRegistrationResponse { streamer_id: request.streamer_id, instance_id, name: request.name, token }))
+    Ok(Json(VerifyRegistrationResponse {
+        streamer_id: request.streamer_id,
+        instance_id,
+        name: request.name,
+        token,
+    }))
 }
 
 #[derive(Deserialize)]
-pub struct RegistrationStatusQuery { pub pairing_id: Uuid }
+pub struct RegistrationStatusQuery {
+    pub pairing_id: Uuid,
+}
 #[derive(Serialize)]
-pub struct RegistrationStatusResponse { pub pairing_id: Uuid, pub status: String }
+pub struct RegistrationStatusResponse {
+    pub pairing_id: Uuid,
+    pub status: String,
+}
 
-pub async fn registration_status(State(state): State<AppState>, Query(query): Query<RegistrationStatusQuery>) -> Result<Json<RegistrationStatusResponse>, AppError> {
+pub async fn registration_status(
+    State(state): State<AppState>,
+    Query(query): Query<RegistrationStatusQuery>,
+) -> Result<Json<RegistrationStatusResponse>, AppError> {
     let mut conn = state.valkey.get_multiplexed_async_connection().await?;
-    let exists: bool = conn.exists(format!("streambot_registration:{}", query.pairing_id)).await?;
-    Ok(Json(RegistrationStatusResponse { pairing_id: query.pairing_id, status: if exists { "pending" } else { "expired_or_completed" }.into() }))
+    let exists: bool = conn
+        .exists(format!("streambot_registration:{}", query.pairing_id))
+        .await?;
+    Ok(Json(RegistrationStatusResponse {
+        pairing_id: query.pairing_id,
+        status: if exists {
+            "pending"
+        } else {
+            "expired_or_completed"
+        }
+        .into(),
+    }))
 }
 
 pub async fn ws_user(
@@ -212,20 +309,56 @@ async fn handle_user_socket(state: AppState, socket: WebSocket, session: Session
     let twitch_user_id = session.twitch_user_id.clone();
     let (mut sender, mut receiver) = socket.split();
     let (tx, mut rx) = mpsc::channel::<String>(32);
-    state.user_connections.write().await.entry(twitch_user_id.clone()).or_default().push(tx);
+    state
+        .user_connections
+        .write()
+        .await
+        .entry(twitch_user_id.clone())
+        .or_default()
+        .push(tx);
 
-    let _ = sender.send(Message::Text(json!({"type":"connected","scope":"user"}).to_string().into())).await;
+    let _ = sender
+        .send(Message::Text(
+            json!({"type":"connected","scope":"user"})
+                .to_string()
+                .into(),
+        ))
+        .await;
     if let Ok(user) = websocket_me(&state, &session).await {
-        let _ = sender.send(Message::Text(json!({"type":"notify_user_update","user":user}).to_string().into())).await;
+        let _ = sender
+            .send(Message::Text(
+                json!({"type":"notify_user_update","user":user})
+                    .to_string()
+                    .into(),
+            ))
+            .await;
     }
     if let Ok(settings) = websocket_user_settings(&state, &session).await {
-        let _ = sender.send(Message::Text(json!({"type":"notify_user_settings_update","settings":settings}).to_string().into())).await;
+        let _ = sender
+            .send(Message::Text(
+                json!({"type":"notify_user_settings_update","settings":settings})
+                    .to_string()
+                    .into(),
+            ))
+            .await;
     }
     if let Ok(streamers) = websocket_streamers(&state, &session).await {
-        let _ = sender.send(Message::Text(json!({"type":"notify_streamers_update","streamers":streamers}).to_string().into())).await;
+        let _ = sender
+            .send(Message::Text(
+                json!({"type":"notify_streamers_update","streamers":streamers})
+                    .to_string()
+                    .into(),
+            ))
+            .await;
     }
     if let Ok(instances) = websocket_instances(&state, &session).await {
-        let _ = sender.send(Message::Text(json!({"type":"notify_instances_update","instances":instances}).to_string().into())).await;
+        let _ = sender
+            .send(Message::Text(
+                json!({"type":"notify_instances_update","instances":instances})
+                    .to_string()
+                    .into(),
+            ))
+            .await;
     }
     if let Ok(integrations) = websocket_kofi_settings(&state, &session).await {
         let data = integrations
@@ -233,18 +366,31 @@ async fn handle_user_socket(state: AppState, socket: WebSocket, session: Session
             .and_then(|items| items.first())
             .cloned()
             .unwrap_or(Value::Null);
-        let _ = sender.send(Message::Text(json!({
-            "type":"notify_kofi_settings_update",
-            "data":data,
-            "integrations":integrations
-        }).to_string().into())).await;
+        let _ = sender
+            .send(Message::Text(
+                json!({
+                    "type":"notify_kofi_settings_update",
+                    "data":data,
+                    "integrations":integrations
+                })
+                .to_string()
+                .into(),
+            ))
+            .await;
     }
     if let Ok(mut conn) = state.valkey.get_multiplexed_async_connection().await {
-        let ids: Vec<String> = conn.smembers(format!("streambot_registration_user:{twitch_user_id}")).await.unwrap_or_default();
+        let ids: Vec<String> = conn
+            .smembers(format!("streambot_registration_user:{twitch_user_id}"))
+            .await
+            .unwrap_or_default();
         for id in ids {
-            if let Ok(Some(raw)) = conn.get::<_, Option<String>>(format!("streambot_registration:{id}")).await {
+            if let Ok(Some(raw)) = conn
+                .get::<_, Option<String>>(format!("streambot_registration:{id}"))
+                .await
+            {
                 if let Ok(req) = serde_json::from_str::<RegistrationRequest>(&raw) {
-                    let remaining_seconds: u64 = conn.ttl(format!("streambot_registration:{id}"))
+                    let remaining_seconds: u64 = conn
+                        .ttl(format!("streambot_registration:{id}"))
                         .await
                         .ok()
                         .and_then(|ttl: i64| (ttl > 0).then_some(ttl as u64))
@@ -260,7 +406,8 @@ async fn handle_user_socket(state: AppState, socket: WebSocket, session: Session
                         "expires_in":remaining_seconds,
                         "remaining_seconds":remaining_seconds,
                         "progress":progress
-                    }).to_string();
+                    })
+                    .to_string();
                     let _ = sender.send(Message::Text(msg.into())).await;
                 }
             }
@@ -269,7 +416,9 @@ async fn handle_user_socket(state: AppState, socket: WebSocket, session: Session
 
     let send_task = tokio::spawn(async move {
         while let Some(text) = rx.recv().await {
-            if sender.send(Message::Text(text.into())).await.is_err() { break; }
+            if sender.send(Message::Text(text.into())).await.is_err() {
+                break;
+            }
         }
     });
     while let Some(message) = receiver.next().await {
@@ -281,9 +430,13 @@ async fn handle_user_socket(state: AppState, socket: WebSocket, session: Session
                     }
                     Ok(None) => {}
                     Err(error) => {
-                        let reply = json!({"type":"notify_error","error":error.to_string()}).to_string();
-                        if let Some(list) = state.user_connections.read().await.get(&twitch_user_id) {
-                            if let Some(tx) = list.last() { let _ = tx.try_send(reply); }
+                        let reply =
+                            json!({"type":"notify_error","error":error.to_string()}).to_string();
+                        if let Some(list) = state.user_connections.read().await.get(&twitch_user_id)
+                        {
+                            if let Some(tx) = list.last() {
+                                let _ = tx.try_send(reply);
+                            }
                         }
                     }
                 }
@@ -300,9 +453,10 @@ async fn handle_user_socket(state: AppState, socket: WebSocket, session: Session
     } else {
         false
     };
-    if remove_user { connections.remove(&twitch_user_id); }
+    if remove_user {
+        connections.remove(&twitch_user_id);
+    }
 }
-
 
 pub async fn ws_instance(
     ws: WebSocketUpgrade,
@@ -326,7 +480,10 @@ async fn handle_instance_socket(
     let (mut sender, mut receiver) = socket.split();
     let (tx, mut rx) = mpsc::channel::<String>(16);
 
-    state.instance_connections.write().await
+    state
+        .instance_connections
+        .write()
+        .await
         .entry(instance_id)
         .or_default()
         .entry(twitch_user_id.clone())
@@ -336,11 +493,19 @@ async fn handle_instance_socket(
 
     tracing::info!(%instance_id, twitch_user_id=%twitch_user_id, "instance panel websocket connected");
 
-    if sender.send(Message::Text(json!({
-        "type":"connected",
-        "scope":"instance",
-        "instance_id":instance_id
-    }).to_string().into())).await.is_err() {
+    if sender
+        .send(Message::Text(
+            json!({
+                "type":"connected",
+                "scope":"instance",
+                "instance_id":instance_id
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .is_err()
+    {
         drop(rx);
         remove_instance_connection(&state, instance_id, &twitch_user_id).await;
         return;
@@ -350,36 +515,62 @@ async fn handle_instance_socket(
     let initial_dashboard = match websocket_dashboard(&state, &session, instance_id).await {
         Ok(dashboard) => dashboard,
         Err(error) => {
-            let _ = sender.send(Message::Text(json!({
-                "type":"notify_error",
-                "instance_id":instance_id,
-                "error":error.to_string()
-            }).to_string().into())).await;
+            let _ = sender
+                .send(Message::Text(
+                    json!({
+                        "type":"notify_error",
+                        "instance_id":instance_id,
+                        "error":error.to_string()
+                    })
+                    .to_string()
+                    .into(),
+                ))
+                .await;
             drop(rx);
             remove_instance_connection(&state, instance_id, &twitch_user_id).await;
             return;
         }
     };
-    let _ = sender.send(Message::Text(json!({
-        "type":"snapshot",
-        "data":initial_dashboard
-    }).to_string().into())).await;
+    let _ = sender
+        .send(Message::Text(
+            json!({
+                "type":"snapshot",
+                "data":initial_dashboard
+            })
+            .to_string()
+            .into(),
+        ))
+        .await;
 
     if let Ok(mut conn) = state.valkey.get_multiplexed_async_connection().await {
-        let bytes: Option<Vec<u8>> = conn.get(format!("streambot:{instance_id}:yolobox_preview:data")).await.unwrap_or(None);
+        let bytes: Option<Vec<u8>> = conn
+            .get(format!("streambot:{instance_id}:yolobox_preview:data"))
+            .await
+            .unwrap_or(None);
         if let Some(bytes) = bytes {
-            let mime: Option<String> = conn.get(format!("streambot:{instance_id}:yolobox_preview:mime")).await.unwrap_or(None);
-            let _ = sender.send(Message::Text(json!({
-                "type":"notify_yolobox_preview",
-                "instance_id":instance_id,
-                "mime":mime.unwrap_or_else(|| "image/jpeg".into()),
-                "data":BASE64_STANDARD.encode(bytes),
-            }).to_string().into())).await;
+            let mime: Option<String> = conn
+                .get(format!("streambot:{instance_id}:yolobox_preview:mime"))
+                .await
+                .unwrap_or(None);
+            let _ = sender
+                .send(Message::Text(
+                    json!({
+                        "type":"notify_yolobox_preview",
+                        "instance_id":instance_id,
+                        "mime":mime.unwrap_or_else(|| "image/jpeg".into()),
+                        "data":BASE64_STANDARD.encode(bytes),
+                    })
+                    .to_string()
+                    .into(),
+                ))
+                .await;
         }
     }
 
     let webcam_state = webcam_state_message(&state, instance_id).await;
-    let _ = sender.send(Message::Text(webcam_state.to_string().into())).await;
+    let _ = sender
+        .send(Message::Text(webcam_state.to_string().into()))
+        .await;
 
     // Every instance websocket owns its own Tokio send task/queue. A slow or noisy
     // instance therefore cannot block another instance's frontend updates.
@@ -391,7 +582,9 @@ async fn handle_instance_socket(
                 text = rx.recv() => match text { Some(text) => Message::Text(text.into()), None => break },
                 _ = ping.tick() => Message::Ping(Vec::new().into()),
             };
-            if sender.send(message).await.is_err() { break; }
+            if sender.send(message).await.is_err() {
+                break;
+            }
         }
     });
 
@@ -404,11 +597,17 @@ async fn handle_instance_socket(
                     }
                     Ok(None) => {}
                     Err(error) => {
-                        notify_instance_user(&state, instance_id, &twitch_user_id, json!({
-                            "type":"notify_error",
-                            "instance_id":instance_id,
-                            "error":error.to_string()
-                        })).await;
+                        notify_instance_user(
+                            &state,
+                            instance_id,
+                            &twitch_user_id,
+                            json!({
+                                "type":"notify_error",
+                                "instance_id":instance_id,
+                                "error":error.to_string()
+                            }),
+                        )
+                        .await;
                     }
                 }
             }
@@ -436,25 +635,48 @@ async fn handle_instance_message(
 
     match kind {
         "twitch_action" | "action" => {
-            let method = value.get("method").and_then(Value::as_str)
+            let method = value
+                .get("method")
+                .and_then(Value::as_str)
                 .ok_or_else(|| AppError::BadRequest("method is required".into()))?;
-            if !matches!(method,
-                "twitch_timeout" | "twitch_ban" | "twitch_unban" | "twitch_warn" |
-                "twitch_clear_chat" | "twitch_delete_message" |
-                "twitch_unmoderator" |
-                "twitch_unvip" |
-                "twitch_shield_mode" |
-                "twitch_slow_chat" | "twitch_emote_only" |
-                "twitch_followers_only" | "twitch_subscribers_only" |
-                "twitch_unique_chat"
+            if !matches!(
+                method,
+                "twitch_timeout"
+                    | "twitch_ban"
+                    | "twitch_unban"
+                    | "twitch_warn"
+                    | "twitch_clear_chat"
+                    | "twitch_delete_message"
+                    | "twitch_unmoderator"
+                    | "twitch_unvip"
+                    | "twitch_shield_mode"
+                    | "twitch_slow_chat"
+                    | "twitch_emote_only"
+                    | "twitch_followers_only"
+                    | "twitch_subscribers_only"
+                    | "twitch_unique_chat"
             ) {
-                return Err(AppError::BadRequest("unsupported Twitch cloud action".into()));
+                return Err(AppError::BadRequest(
+                    "unsupported Twitch cloud action".into(),
+                ));
             }
             let params = value.get("params").cloned().unwrap_or(Value::Null);
-            let request_id = value.get("request_id").and_then(Value::as_str)
-                .and_then(|v| Uuid::parse_str(v).ok()).unwrap_or_else(Uuid::new_v4);
+            let request_id = value
+                .get("request_id")
+                .and_then(Value::as_str)
+                .and_then(|v| Uuid::parse_str(v).ok())
+                .unwrap_or_else(Uuid::new_v4);
 
-            websocket_dashboard_action(state, session, instance_id, "twitch", method, params, request_id).await?;
+            websocket_dashboard_action(
+                state,
+                session,
+                instance_id,
+                "twitch",
+                method,
+                params,
+                request_id,
+            )
+            .await?;
             Ok(Some(json!({
                 "type":"notify_dashboard_action_accepted",
                 "instance_id":instance_id,
@@ -464,17 +686,33 @@ async fn handle_instance_message(
             })))
         }
         "dashboard_action" => {
-            let section = value.get("section").and_then(Value::as_str)
+            let section = value
+                .get("section")
+                .and_then(Value::as_str)
                 .ok_or_else(|| AppError::BadRequest("section is required".into()))?;
-            let action = value.get("action").and_then(Value::as_str)
+            let action = value
+                .get("action")
+                .and_then(Value::as_str)
                 .ok_or_else(|| AppError::BadRequest("action is required".into()))?;
             let payload = value.get("payload").cloned().unwrap_or(Value::Null);
-            let request_id = value.get("request_id").and_then(Value::as_str)
-                .and_then(|v| Uuid::parse_str(v).ok()).unwrap_or_else(Uuid::new_v4);
+            let request_id = value
+                .get("request_id")
+                .and_then(Value::as_str)
+                .and_then(|v| Uuid::parse_str(v).ok())
+                .unwrap_or_else(Uuid::new_v4);
 
             // Re-check access for every mutation so a socket that lost moderator
             // access cannot keep controlling the instance until it reconnects.
-            websocket_dashboard_action(state, session, instance_id, section, action, payload, request_id).await?;
+            websocket_dashboard_action(
+                state,
+                session,
+                instance_id,
+                section,
+                action,
+                payload,
+                request_id,
+            )
+            .await?;
             Ok(Some(json!({
                 "type":"notify_dashboard_action_accepted",
                 "instance_id":instance_id,
@@ -485,14 +723,21 @@ async fn handle_instance_message(
         }
         "resync" => {
             let dashboard = websocket_dashboard(state, session, instance_id).await?;
-            Ok(Some(json!({"type":"notify_dashboard_snapshot","data":dashboard,"source":"resync"})))
+            Ok(Some(
+                json!({"type":"notify_dashboard_snapshot","data":dashboard,"source":"resync"}),
+            ))
         }
-        _ => Err(AppError::BadRequest("unknown instance websocket message type".into())),
+        _ => Err(AppError::BadRequest(
+            "unknown instance websocket message type".into(),
+        )),
     }
 }
 
-
-async fn handle_user_message(state: &AppState, session: &Session, text: &str) -> Result<Option<Value>, AppError> {
+async fn handle_user_message(
+    state: &AppState,
+    session: &Session,
+    text: &str,
+) -> Result<Option<Value>, AppError> {
     let value: Value = serde_json::from_str(text)
         .map_err(|_| AppError::BadRequest("websocket message must be valid JSON".into()))?;
     let kind = value.get("type").and_then(Value::as_str).unwrap_or("");
@@ -500,8 +745,11 @@ async fn handle_user_message(state: &AppState, session: &Session, text: &str) ->
         "update_user_settings" => {
             let language = value.get("language").and_then(Value::as_str);
             let dashboard_layouts = value.get("dashboard_layouts");
-            let settings = websocket_update_user_settings(state, session, language, dashboard_layouts).await?;
-            Ok(Some(json!({"type":"notify_user_settings_update","settings":settings,"source":"mutation"})))
+            let settings =
+                websocket_update_user_settings(state, session, language, dashboard_layouts).await?;
+            Ok(Some(
+                json!({"type":"notify_user_settings_update","settings":settings,"source":"mutation"}),
+            ))
         }
         "save_kofi_settings" => {
             let streamer_id = parse_uuid_field(&value, "streamer_id")?;
@@ -513,7 +761,8 @@ async fn handle_user_message(state: &AppState, session: &Session, text: &str) ->
                 streamer_id,
                 verification_token,
                 relay_urls,
-            ).await?;
+            )
+            .await?;
             let integrations = websocket_kofi_settings(state, session).await?;
             Ok(Some(json!({
                 "type":"notify_kofi_settings_update",
@@ -541,7 +790,9 @@ async fn handle_user_message(state: &AppState, session: &Session, text: &str) ->
         }
         "create_instance" => {
             let streamer_id = parse_uuid_field(&value, "streamer_id")?;
-            let name = value.get("name").and_then(Value::as_str)
+            let name = value
+                .get("name")
+                .and_then(Value::as_str)
                 .ok_or_else(|| AppError::BadRequest("name is required".into()))?;
 
             let instance = websocket_create_instance(state, session, streamer_id, name).await?;
@@ -549,16 +800,26 @@ async fn handle_user_message(state: &AppState, session: &Session, text: &str) ->
             // Creation is intentionally emitted as two ordered notifications:
             // 1. immediate creation event (also carries the one-time token)
             // 2. freshly rebuilt canonical list that the frontend treats as authoritative
-            notify_user(state, &session.twitch_user_id, json!({
-                "type": "notify_instance_created",
-                "instance": instance
-            })).await;
+            notify_user(
+                state,
+                &session.twitch_user_id,
+                json!({
+                    "type": "notify_instance_created",
+                    "instance": instance
+                }),
+            )
+            .await;
 
             let instances = websocket_instances(state, session).await?;
-            notify_user(state, &session.twitch_user_id, json!({
-                "type": "notify_instances_update",
-                "instances": instances
-            })).await;
+            notify_user(
+                state,
+                &session.twitch_user_id,
+                json!({
+                    "type": "notify_instances_update",
+                    "instances": instances
+                }),
+            )
+            .await;
 
             Ok(None)
         }
@@ -568,7 +829,9 @@ async fn handle_user_message(state: &AppState, session: &Session, text: &str) ->
             // Capture moderators before deleting cache/state so their open panels can
             // immediately remove the instance too. websocket_delete_instance resolves
             // the owning streamer internally and enforces owner-only access.
-            let moderators = load_moderator_map(state, instance_id).await.unwrap_or_else(|_| json!([]));
+            let moderators = load_moderator_map(state, instance_id)
+                .await
+                .unwrap_or_else(|_| json!([]));
             let mut affected_users = moderator_ids(&moderators);
             affected_users.push(session.twitch_user_id.clone());
             affected_users.sort();
@@ -586,8 +849,16 @@ async fn handle_user_message(state: &AppState, session: &Session, text: &str) ->
 
             // Drop the local Streambot command channel and all per-instance viewer
             // channels. Dropping the senders causes their websocket tasks to finish.
-            state.streambot_connections.write().await.remove(&instance_id);
-            state.instance_connections.write().await.remove(&instance_id);
+            state
+                .streambot_connections
+                .write()
+                .await
+                .remove(&instance_id);
+            state
+                .instance_connections
+                .write()
+                .await
+                .remove(&instance_id);
             purge_instance_cache(state, instance_id).await;
 
             let instances = websocket_instances(state, session).await?;
@@ -616,10 +887,11 @@ async fn handle_user_message(state: &AppState, session: &Session, text: &str) ->
                 "kofi_integrations":kofi_integrations
             })))
         }
-        _ => Err(AppError::BadRequest("unknown user websocket message type".into())),
+        _ => Err(AppError::BadRequest(
+            "unknown user websocket message type".into(),
+        )),
     }
 }
-
 
 async fn purge_instance_cache(state: &AppState, instance_id: Uuid) {
     // The instance row (and its webcam_streams rows) is already gone; active
@@ -652,13 +924,19 @@ async fn purge_instance_cache(state: &AppState, instance_id: Uuid) {
         keys.push(format!("streambot:{instance_id}:dashboard:{section}"));
     }
 
-    if let Err(err) = redis::cmd("DEL").arg(keys).query_async::<()>(&mut conn).await {
+    if let Err(err) = redis::cmd("DEL")
+        .arg(keys)
+        .query_async::<()>(&mut conn)
+        .await
+    {
         tracing::warn!(%instance_id, error=?err, "failed to purge deleted instance cache");
     }
 }
 
 fn parse_uuid_field(value: &Value, field: &str) -> Result<Uuid, AppError> {
-    let raw = value.get(field).and_then(Value::as_str)
+    let raw = value
+        .get(field)
+        .and_then(Value::as_str)
         .ok_or_else(|| AppError::BadRequest(format!("{field} is required")))?;
     Uuid::parse_str(raw).map_err(|_| AppError::BadRequest(format!("{field} is invalid")))
 }
@@ -708,17 +986,22 @@ fn spawn_registration_countdown(
 
             if ttl > 0 {
                 let remaining_seconds = ttl as u64;
-                notify_user(&state, &twitch_user_id, json!({
-                    "type": "notify_streambot_registration",
-                    "status": "pending",
-                    "pairing_id": pairing_id,
-                    "name": name,
-                    "twitch_login": twitch_login,
-                    "pin": pin,
-                    "expires_in": remaining_seconds,
-                    "remaining_seconds": remaining_seconds,
-                    "progress": registration_progress_percent(remaining_seconds),
-                })).await;
+                notify_user(
+                    &state,
+                    &twitch_user_id,
+                    json!({
+                        "type": "notify_streambot_registration",
+                        "status": "pending",
+                        "pairing_id": pairing_id,
+                        "name": name,
+                        "twitch_login": twitch_login,
+                        "pin": pin,
+                        "expires_in": remaining_seconds,
+                        "remaining_seconds": remaining_seconds,
+                        "progress": registration_progress_percent(remaining_seconds),
+                    }),
+                )
+                .await;
                 continue;
             }
 
@@ -726,19 +1009,27 @@ fn spawn_registration_countdown(
             // task sees the registration key disappear. Natural expiry leaves it
             // in the slightly longer-lived set, which lets us avoid sending an
             // incorrect `expired` update after a successful verification.
-            let still_pending: bool = conn.sismember(&user_key, &pairing_id_string).await.unwrap_or(false);
+            let still_pending: bool = conn
+                .sismember(&user_key, &pairing_id_string)
+                .await
+                .unwrap_or(false);
             if still_pending {
                 let _: Result<usize, _> = conn.srem(&user_key, &pairing_id_string).await;
-                notify_user(&state, &twitch_user_id, json!({
-                    "type": "notify_streambot_registration",
-                    "status": "expired",
-                    "pairing_id": pairing_id,
-                    "name": name,
-                    "twitch_login": twitch_login,
-                    "expires_in": 0,
-                    "remaining_seconds": 0,
-                    "progress": 0,
-                })).await;
+                notify_user(
+                    &state,
+                    &twitch_user_id,
+                    json!({
+                        "type": "notify_streambot_registration",
+                        "status": "expired",
+                        "pairing_id": pairing_id,
+                        "name": name,
+                        "twitch_login": twitch_login,
+                        "expires_in": 0,
+                        "remaining_seconds": 0,
+                        "progress": 0,
+                    }),
+                )
+                .await;
             }
             break;
         }
@@ -750,22 +1041,32 @@ async fn notify_user(state: &AppState, twitch_user_id: &str, value: Value) {
     let mut connections = state.user_connections.write().await;
     if let Some(list) = connections.get_mut(twitch_user_id) {
         list.retain(|sender| !sender.is_closed());
-        for sender in list.iter() { let _ = sender.try_send(text.clone()); }
+        for sender in list.iter() {
+            let _ = sender.try_send(text.clone());
+        }
     }
 }
 
 async fn notify_users(state: &AppState, mut user_ids: Vec<String>, value: Value) {
     user_ids.sort();
     user_ids.dedup();
-    for user_id in user_ids { notify_user(state, &user_id, value.clone()).await; }
+    for user_id in user_ids {
+        notify_user(state, &user_id, value.clone()).await;
+    }
 }
 
 pub(crate) async fn notify_instance(state: &AppState, instance_id: Uuid, value: Value) {
     let text = value.to_string();
     let senders: Vec<mpsc::Sender<String>> = {
         let connections = state.instance_connections.read().await;
-        connections.get(&instance_id)
-            .map(|users| users.values().flat_map(|list| list.iter().cloned()).collect())
+        connections
+            .get(&instance_id)
+            .map(|users| {
+                users
+                    .values()
+                    .flat_map(|list| list.iter().cloned())
+                    .collect()
+            })
             .unwrap_or_default()
     };
     for sender in senders {
@@ -774,11 +1075,17 @@ pub(crate) async fn notify_instance(state: &AppState, instance_id: Uuid, value: 
     cleanup_instance_connections(state, instance_id).await;
 }
 
-async fn notify_instance_user(state: &AppState, instance_id: Uuid, twitch_user_id: &str, value: Value) {
+async fn notify_instance_user(
+    state: &AppState,
+    instance_id: Uuid,
+    twitch_user_id: &str,
+    value: Value,
+) {
     let text = value.to_string();
     let senders: Vec<mpsc::Sender<String>> = {
         let connections = state.instance_connections.read().await;
-        connections.get(&instance_id)
+        connections
+            .get(&instance_id)
             .and_then(|users| users.get(twitch_user_id))
             .map(|list| list.to_vec())
             .unwrap_or_default()
@@ -791,7 +1098,9 @@ async fn notify_instance_user(state: &AppState, instance_id: Uuid, twitch_user_i
 
 async fn cleanup_instance_connections(state: &AppState, instance_id: Uuid) {
     let mut connections = state.instance_connections.write().await;
-    let Some(users) = connections.get_mut(&instance_id) else { return };
+    let Some(users) = connections.get_mut(&instance_id) else {
+        return;
+    };
     let before = users.len();
     users.retain(|_, list| {
         list.retain(|sender| !sender.is_closed());
@@ -802,12 +1111,22 @@ async fn cleanup_instance_connections(state: &AppState, instance_id: Uuid) {
         connections.remove(&instance_id);
     }
     drop(connections);
-    if user_left { publish_connected_moderators(state, instance_id).await; }
+    if user_left {
+        publish_connected_moderators(state, instance_id).await;
+    }
 }
 
 /// Tells the Streambot which moderators have its panel open. Older Streambots ignore the message.
 async fn publish_connected_moderators(state: &AppState, instance_id: Uuid) {
-    let Some(streambot) = state.streambot_connections.read().await.get(&instance_id).cloned() else { return };
+    let Some(streambot) = state
+        .streambot_connections
+        .read()
+        .await
+        .get(&instance_id)
+        .cloned()
+    else {
+        return;
+    };
     let moderators = match load_moderator_map(state, instance_id).await {
         Ok(moderators) => moderators,
         Err(error) => {
@@ -817,31 +1136,58 @@ async fn publish_connected_moderators(state: &AppState, instance_id: Uuid) {
     };
     // Queue while holding the lock, so a later join or leave cannot be overtaken by this list.
     let connections = state.instance_connections.read().await;
-    let connected = connections.get(&instance_id).map(|users| users.keys().map(String::as_str).collect::<Vec<_>>()).unwrap_or_default();
+    let connected = connections
+        .get(&instance_id)
+        .map(|users| users.keys().map(String::as_str).collect::<Vec<_>>())
+        .unwrap_or_default();
     let message = json!({
         "type":"notify_cloud_moderators",
         "moderators":connected_moderators(&moderators, &connected)
     });
-    if streambot.try_send(Message::Text(message.to_string().into())).is_err() {
+    if streambot
+        .try_send(Message::Text(message.to_string().into()))
+        .is_err()
+    {
         tracing::warn!(%instance_id, "failed to queue the panel presence for the Streambot");
     }
 }
 
 /// The moderators among the connected users, sorted by name. The owner is not in the map.
 fn connected_moderators(moderators: &Value, connected: &[&str]) -> Vec<Value> {
-    let text = |item: &Value, keys: &[&str]| keys.iter().find_map(|key| item.get(*key).and_then(Value::as_str)).unwrap_or_default().to_owned();
+    let text = |item: &Value, keys: &[&str]| {
+        keys.iter()
+            .find_map(|key| item.get(*key).and_then(Value::as_str))
+            .unwrap_or_default()
+            .to_owned()
+    };
     let entries: Vec<(String, &Value)> = match moderators {
         Value::Array(items) => items.iter().map(|item| (String::new(), item)).collect(),
         Value::Object(map) => map.iter().map(|(key, item)| (key.clone(), item)).collect(),
         _ => Vec::new(),
     };
-    let mut result: Vec<(String, Value)> = entries.into_iter().filter_map(|(key, item)| {
-        let id = Some(text(item, &["twitch_user_id", "user_id", "id"])).filter(|id| !id.is_empty()).unwrap_or(key);
-        if !connected.contains(&id.as_str()) { return None; }
-        let login = text(item, &["login", "name"]);
-        let name = [text(item, &["display_name", "displayName"]), login.clone(), id.clone()].into_iter().find(|name| !name.is_empty())?;
-        Some((name.to_lowercase(), json!({"twitch_user_id":id,"login":login,"display_name":name})))
-    }).collect();
+    let mut result: Vec<(String, Value)> = entries
+        .into_iter()
+        .filter_map(|(key, item)| {
+            let id = Some(text(item, &["twitch_user_id", "user_id", "id"]))
+                .filter(|id| !id.is_empty())
+                .unwrap_or(key);
+            if !connected.contains(&id.as_str()) {
+                return None;
+            }
+            let login = text(item, &["login", "name"]);
+            let name = [
+                text(item, &["display_name", "displayName"]),
+                login.clone(),
+                id.clone(),
+            ]
+            .into_iter()
+            .find(|name| !name.is_empty())?;
+            Some((
+                name.to_lowercase(),
+                json!({"twitch_user_id":id,"login":login,"display_name":name}),
+            ))
+        })
+        .collect();
     result.sort_by(|a, b| a.0.cmp(&b.0));
     result.into_iter().map(|(_, moderator)| moderator).collect()
 }
@@ -867,10 +1213,16 @@ async fn remove_instance_connection(state: &AppState, instance_id: Uuid, twitch_
 }
 
 async fn revoke_instance_user(state: &AppState, instance_id: Uuid, twitch_user_id: &str) {
-    notify_instance_user(state, instance_id, twitch_user_id, json!({
-        "type":"notify_instance_access_revoked",
-        "instance_id":instance_id
-    })).await;
+    notify_instance_user(
+        state,
+        instance_id,
+        twitch_user_id,
+        json!({
+            "type":"notify_instance_access_revoked",
+            "instance_id":instance_id
+        }),
+    )
+    .await;
     let mut connections = state.instance_connections.write().await;
     let remove_instance = if let Some(users) = connections.get_mut(&instance_id) {
         users.remove(twitch_user_id);
@@ -888,16 +1240,37 @@ async fn revoke_instance_user(state: &AppState, instance_id: Uuid, twitch_user_i
 fn moderator_ids(value: &Value) -> Vec<String> {
     let mut out = Vec::new();
     match value {
-        Value::Array(items) => for item in items {
-            if let Some(id) = item.get("twitch_user_id").or_else(|| item.get("user_id")).or_else(|| item.get("id")).and_then(Value::as_str) { out.push(id.to_owned()); }
-        },
-        Value::Object(map) => for (key, item) in map {
-            if let Some(id) = item.get("twitch_user_id").or_else(|| item.get("user_id")).or_else(|| item.get("id")).and_then(Value::as_str) { out.push(id.to_owned()); }
-            else if !key.is_empty() { out.push(key.clone()); }
-        },
+        Value::Array(items) => {
+            for item in items {
+                if let Some(id) = item
+                    .get("twitch_user_id")
+                    .or_else(|| item.get("user_id"))
+                    .or_else(|| item.get("id"))
+                    .and_then(Value::as_str)
+                {
+                    out.push(id.to_owned());
+                }
+            }
+        }
+        Value::Object(map) => {
+            for (key, item) in map {
+                if let Some(id) = item
+                    .get("twitch_user_id")
+                    .or_else(|| item.get("user_id"))
+                    .or_else(|| item.get("id"))
+                    .and_then(Value::as_str)
+                {
+                    out.push(id.to_owned());
+                } else if !key.is_empty() {
+                    out.push(key.clone());
+                }
+            }
+        }
         _ => {}
     }
-    out.sort(); out.dedup(); out
+    out.sort();
+    out.dedup();
+    out
 }
 
 #[derive(Deserialize)]
@@ -911,7 +1284,8 @@ pub async fn ws_streambot(
     headers: HeaderMap,
     Query(query): Query<WsQuery>,
 ) -> Result<impl IntoResponse, AppError> {
-    let token = query.token
+    let token = query
+        .token
         .or_else(|| bearer_token(&headers))
         .ok_or(AppError::Unauthorized)?;
 
@@ -940,7 +1314,11 @@ async fn handle_socket(
 
     let (mut sender, mut receiver) = socket.split();
     let (tx, mut rx) = mpsc::channel::<Message>(64);
-    state.streambot_connections.write().await.insert(instance_id, tx.clone());
+    state
+        .streambot_connections
+        .write()
+        .await
+        .insert(instance_id, tx.clone());
     if let Err(error) = mark_instance_alive(&state, instance_id).await {
         tracing::debug!(%instance_id, error = ?error, "failed to mark Streambot instance alive");
     }
@@ -951,9 +1329,14 @@ async fn handle_socket(
         "streamer_id": streamer_id,
         "instance_id": instance_id,
         "name": name,
-    }).to_string();
+    })
+    .to_string();
     if sender.send(Message::Text(connected.into())).await.is_err() {
-        state.streambot_connections.write().await.remove(&instance_id);
+        state
+            .streambot_connections
+            .write()
+            .await
+            .remove(&instance_id);
         return;
     }
 
@@ -1012,7 +1395,9 @@ async fn handle_socket(
     // new connection may have started a fresh webcam session.
     let superseded = {
         let mut connections = state.streambot_connections.write().await;
-        let superseded = connections.get(&instance_id).is_some_and(|current| !current.same_channel(&tx));
+        let superseded = connections
+            .get(&instance_id)
+            .is_some_and(|current| !current.same_channel(&tx));
         if !superseded {
             connections.remove(&instance_id);
         }
@@ -1026,7 +1411,8 @@ async fn handle_socket(
         tracing::warn!(%instance_id, error = ?error, "failed to clean up webcam streams on disconnect");
     }
     if let Ok(mut conn) = state.valkey.get_multiplexed_async_connection().await {
-        let _: redis::RedisResult<usize> = conn.del(format!("streambot:{instance_id}:online")).await;
+        let _: redis::RedisResult<usize> =
+            conn.del(format!("streambot:{instance_id}:online")).await;
     }
     notify_instance_presence(&state, streamer_id, instance_id, false).await;
     tracing::info!(%instance_id, "Streambot websocket disconnected");
@@ -1034,7 +1420,9 @@ async fn handle_socket(
 
 async fn mark_instance_alive(state: &AppState, instance_id: Uuid) -> Result<(), AppError> {
     let mut conn = state.valkey.get_multiplexed_async_connection().await?;
-    let _: () = conn.set_ex(format!("streambot:{instance_id}:online"), "1", 30).await?;
+    let _: () = conn
+        .set_ex(format!("streambot:{instance_id}:online"), "1", 30)
+        .await?;
     Ok(())
 }
 
@@ -1051,31 +1439,58 @@ async fn handle_streambot_message(
 
     match kind {
         "moderators" => {
-            let moderators = value.get("moderators").cloned().unwrap_or_else(|| json!([]));
-            let old_raw: Option<String> = conn.get(format!("streambot:{instance_id}:moderators")).await?;
-            let old_value = old_raw.as_deref().and_then(|raw| serde_json::from_str::<Value>(raw).ok()).unwrap_or_else(|| json!([]));
+            let moderators = value
+                .get("moderators")
+                .cloned()
+                .unwrap_or_else(|| json!([]));
+            let old_raw: Option<String> = conn
+                .get(format!("streambot:{instance_id}:moderators"))
+                .await?;
+            let old_value = old_raw
+                .as_deref()
+                .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+                .unwrap_or_else(|| json!([]));
             if old_value != moderators {
                 let old_ids = moderator_ids(&old_value);
                 let new_ids = moderator_ids(&moderators);
-                let _: () = conn.set(
-                    format!("streambot:{instance_id}:moderators"),
-                    serde_json::to_string(&moderators).map_err(|e| AppError::Internal(e.into()))?,
-                ).await?;
+                let _: () = conn
+                    .set(
+                        format!("streambot:{instance_id}:moderators"),
+                        serde_json::to_string(&moderators)
+                            .map_err(|e| AppError::Internal(e.into()))?,
+                    )
+                    .await?;
 
-                let owner: Option<String> = sqlx::query_scalar("SELECT twitch_user_id FROM streamers WHERE id=$1")
-                    .bind(streamer_id).fetch_optional(&state.db).await?;
-                let mut recipients = old_ids.clone(); recipients.extend(new_ids.clone());
-                if let Some(owner) = owner.clone() { recipients.push(owner); }
-                notify_users(state, recipients, json!({
-                    "type":"notify_moderators_update",
-                    "instance_id":instance_id,
-                    "moderators":moderators
-                })).await;
-                notify_instance(state, instance_id, json!({
-                    "type":"notify_moderators_update",
-                    "instance_id":instance_id,
-                    "moderators":moderators
-                })).await;
+                let owner: Option<String> =
+                    sqlx::query_scalar("SELECT twitch_user_id FROM streamers WHERE id=$1")
+                        .bind(streamer_id)
+                        .fetch_optional(&state.db)
+                        .await?;
+                let mut recipients = old_ids.clone();
+                recipients.extend(new_ids.clone());
+                if let Some(owner) = owner.clone() {
+                    recipients.push(owner);
+                }
+                notify_users(
+                    state,
+                    recipients,
+                    json!({
+                        "type":"notify_moderators_update",
+                        "instance_id":instance_id,
+                        "moderators":moderators
+                    }),
+                )
+                .await;
+                notify_instance(
+                    state,
+                    instance_id,
+                    json!({
+                        "type":"notify_moderators_update",
+                        "instance_id":instance_id,
+                        "moderators":moderators
+                    }),
+                )
+                .await;
 
                 for id in new_ids.iter().filter(|id| !old_ids.contains(id)) {
                     notify_user(state, id, json!({"type":"notify_instance_access_granted","instance_id":instance_id,"streamer_id":streamer_id,"role":"mod"})).await;
@@ -1090,7 +1505,8 @@ async fn handle_streambot_message(
         "snapshot" | "state" | "dashboard_snapshot" => {
             let data = value.get("data").cloned().unwrap_or(Value::Null);
             let panel_state_key = format!("streambot:{instance_id}:panel_state");
-            let panel_serialized = serde_json::to_string(&data).map_err(|e| AppError::Internal(e.into()))?;
+            let panel_serialized =
+                serde_json::to_string(&data).map_err(|e| AppError::Internal(e.into()))?;
             let old_panel: Option<String> = conn.get(&panel_state_key).await?;
             if old_panel.as_deref() != Some(panel_serialized.as_str()) {
                 let _: () = conn.set(&panel_state_key, &panel_serialized).await?;
@@ -1131,7 +1547,9 @@ async fn handle_streambot_message(
                         instance_id,
                         "audio",
                         &Value::Object(audio_full),
-                    ).await? {
+                    )
+                    .await?
+                    {
                         changed_sections.push(("audio".to_owned(), delta));
                     }
                 }
@@ -1140,7 +1558,8 @@ async fn handle_streambot_message(
                 // wrap the actual map in {macros:{...}}. Normalize that shape
                 // before caching. The sanitizer keeps description and removes
                 // hide_from_cloud entries defensively.
-                let macro_source = map.get("macros")
+                let macro_source = map
+                    .get("macros")
                     .or_else(|| map.get("notify_macro_update"))
                     .or_else(|| map.get("notify_macros_update"));
                 if let Some(macros) = macro_source {
@@ -1150,15 +1569,22 @@ async fn handle_streambot_message(
                         instance_id,
                         "macros",
                         &normalized,
-                    ).await? {
+                    )
+                    .await?
+                    {
                         changed_sections.push(("macros".to_owned(), delta));
                     }
                 }
 
                 for (key, section_data) in map {
-                    if matches!(key.as_str(),
-                        "audio" | "notify_audio_update" | "notify_audio_outputs_update" |
-                        "macros" | "notify_macro_update" | "notify_macros_update"
+                    if matches!(
+                        key.as_str(),
+                        "audio"
+                            | "notify_audio_update"
+                            | "notify_audio_outputs_update"
+                            | "macros"
+                            | "notify_macro_update"
+                            | "notify_macros_update"
                     ) {
                         continue;
                     }
@@ -1167,26 +1593,33 @@ async fn handle_streambot_message(
                     } else {
                         cloud_notify_method_section(key)
                     };
-                    let Some(section) = section else { continue; };
+                    let Some(section) = section else {
+                        continue;
+                    };
                     if let Some(delta) = cache_dashboard_full_with_delta(
                         &mut conn,
                         instance_id,
                         section,
                         section_data,
-                    ).await? {
+                    )
+                    .await?
+                    {
                         changed_sections.push((section.to_owned(), delta));
                     }
                 }
 
                 if let Some(version) = map.get("version") {
                     let key = format!("streambot:{instance_id}:dashboard:version");
-                    if let Some(delta) = cache_json_full_with_delta(&mut conn, key, version).await? {
+                    if let Some(delta) = cache_json_full_with_delta(&mut conn, key, version).await?
+                    {
                         meta_delta.insert("version".into(), delta);
                     }
                 }
                 if let Some(connections) = map.get("connections") {
                     let key = format!("streambot:{instance_id}:dashboard:connections");
-                    if let Some(delta) = cache_json_full_with_delta(&mut conn, key, connections).await? {
+                    if let Some(delta) =
+                        cache_json_full_with_delta(&mut conn, key, connections).await?
+                    {
                         meta_delta.insert("connections".into(), delta);
                     }
                 }
@@ -1194,23 +1627,24 @@ async fn handle_streambot_message(
                 // Song-request state may also be present as top-level macro
                 // variables in Backend 3.0 snapshots. Merge only that subtree into
                 // music.songrequest; do not cache the complete variables object.
-                let snapshot_songrequest = map.get("notify_song_request_update")
+                let snapshot_songrequest = map
+                    .get("notify_song_request_update")
                     .or_else(|| map.get("song_requests"))
                     .or_else(|| map.get("songrequest"))
                     .or_else(|| map.get("variables").and_then(|v| v.get("songrequest")))
-                    .or_else(|| map.get("notify_variables_update").and_then(|v| {
-                        v.get("songrequest")
-                            .or_else(|| v.get("variables").and_then(|vars| vars.get("songrequest")))
-                    }))
+                    .or_else(|| {
+                        map.get("notify_variables_update").and_then(|v| {
+                            v.get("songrequest").or_else(|| {
+                                v.get("variables").and_then(|vars| vars.get("songrequest"))
+                            })
+                        })
+                    })
                     .and_then(normalize_song_request_payload);
                 if let Some(songrequest) = snapshot_songrequest {
                     let nested = json!({"songrequest": songrequest});
-                    if let Some(delta) = cache_dashboard_delta(
-                        &mut conn,
-                        instance_id,
-                        "music",
-                        &nested,
-                    ).await? {
+                    if let Some(delta) =
+                        cache_dashboard_delta(&mut conn, instance_id, "music", &nested).await?
+                    {
                         changed_sections.push(("music".to_owned(), delta));
                     }
                 }
@@ -1218,16 +1652,26 @@ async fn handle_streambot_message(
                 // Backend 3.0 can include cached notify state in its initial cloud
                 // snapshot. Persist it independently so a newly opened cloud panel
                 // receives the complete current Twitch user list immediately.
-                if let Some(user_list) = map.get("notify_twitch_user_list").or_else(|| map.get("twitch_user_list")) {
+                if let Some(user_list) = map
+                    .get("notify_twitch_user_list")
+                    .or_else(|| map.get("twitch_user_list"))
+                {
                     let key = format!("streambot:{instance_id}:notify:notify_twitch_user_list");
-                    if let Some(delta) = cache_json_full_with_delta(&mut conn, key, user_list).await? {
-                        notify_instance(state, instance_id, json!({
-                            "type":"update",
-                            "method":"notify_twitch_user_list",
-                            "instance_id":instance_id,
-                            "data":delta,
-                            "updated_at":chrono::Utc::now().to_rfc3339()
-                        })).await;
+                    if let Some(delta) =
+                        cache_json_full_with_delta(&mut conn, key, user_list).await?
+                    {
+                        notify_instance(
+                            state,
+                            instance_id,
+                            json!({
+                                "type":"update",
+                                "method":"notify_twitch_user_list",
+                                "instance_id":instance_id,
+                                "data":delta,
+                                "updated_at":chrono::Utc::now().to_rfc3339()
+                            }),
+                        )
+                        .await;
                     }
                 }
 
@@ -1236,13 +1680,18 @@ async fn handle_streambot_message(
                 if let Some(bootup) = map.get("notify_bootup_stage") {
                     let key = format!("streambot:{instance_id}:notify:notify_bootup_stage");
                     if let Some(delta) = cache_json_full_with_delta(&mut conn, key, bootup).await? {
-                        notify_instance(state, instance_id, json!({
-                            "type":"update",
-                            "method":"notify_bootup_stage",
-                            "instance_id":instance_id,
-                            "data":delta,
-                            "updated_at":chrono::Utc::now().to_rfc3339()
-                        })).await;
+                        notify_instance(
+                            state,
+                            instance_id,
+                            json!({
+                                "type":"update",
+                                "method":"notify_bootup_stage",
+                                "instance_id":instance_id,
+                                "data":delta,
+                                "updated_at":chrono::Utc::now().to_rfc3339()
+                            }),
+                        )
+                        .await;
                         notify_instance_bootup(state, streamer_id, instance_id).await;
                     }
                 }
@@ -1250,7 +1699,12 @@ async fn handle_streambot_message(
 
             if !changed_sections.is_empty() || !meta_delta.is_empty() {
                 let updated_at = chrono::Utc::now().to_rfc3339();
-                let _: () = conn.set(format!("streambot:{instance_id}:dashboard:updated_at"), &updated_at).await?;
+                let _: () = conn
+                    .set(
+                        format!("streambot:{instance_id}:dashboard:updated_at"),
+                        &updated_at,
+                    )
+                    .await?;
                 for (section, delta) in changed_sections {
                     // The cached audio section combines two notifications
                     // (data + outputs). Panels apply notify_audio_update to
@@ -1266,7 +1720,8 @@ async fn handle_streambot_message(
                                 "audio",
                                 data.clone(),
                                 &updated_at,
-                            ).await;
+                            )
+                            .await;
                         }
                         if let Some(outputs) = delta.get("outputs") {
                             notify_cloud_delta_viewers(
@@ -1276,7 +1731,8 @@ async fn handle_streambot_message(
                                 "audio",
                                 outputs.clone(),
                                 &updated_at,
-                            ).await;
+                            )
+                            .await;
                         }
                         continue;
                     }
@@ -1288,7 +1744,8 @@ async fn handle_streambot_message(
                         &section,
                         delta,
                         &updated_at,
-                    ).await;
+                    )
+                    .await;
                 }
                 if !meta_delta.is_empty() {
                     notify_dashboard_meta_delta(
@@ -1296,7 +1753,8 @@ async fn handle_streambot_message(
                         instance_id,
                         Value::Object(meta_delta),
                         &updated_at,
-                    ).await;
+                    )
+                    .await;
                 }
             }
             if let Some(startup) = dashboard.get(STARTUP_METHOD) {
@@ -1309,9 +1767,16 @@ async fn handle_streambot_message(
                 return Err(AppError::BadRequest("unknown dashboard section".into()));
             }
             let data = value.get("data").cloned().unwrap_or(Value::Null);
-            if let Some(delta) = cache_dashboard_full_with_delta(&mut conn, instance_id, section, &data).await? {
+            if let Some(delta) =
+                cache_dashboard_full_with_delta(&mut conn, instance_id, section, &data).await?
+            {
                 let updated_at = chrono::Utc::now().to_rfc3339();
-                let _: () = conn.set(format!("streambot:{instance_id}:dashboard:updated_at"), &updated_at).await?;
+                let _: () = conn
+                    .set(
+                        format!("streambot:{instance_id}:dashboard:updated_at"),
+                        &updated_at,
+                    )
+                    .await?;
                 notify_cloud_delta_viewers(
                     state,
                     instance_id,
@@ -1319,7 +1784,8 @@ async fn handle_streambot_message(
                     section,
                     delta,
                     &updated_at,
-                ).await;
+                )
+                .await;
             }
         }
         "update" => {
@@ -1332,18 +1798,24 @@ async fn handle_streambot_message(
                 }
             } else if method == "notify_audio_update" || method == "notify_audio_outputs_update" {
                 let incoming = value.get("data").cloned().unwrap_or(Value::Null);
-                let field = if method == "notify_audio_outputs_update" { "outputs" } else { "data" };
+                let field = if method == "notify_audio_outputs_update" {
+                    "outputs"
+                } else {
+                    "data"
+                };
                 let mut nested_map = serde_json::Map::new();
                 nested_map.insert(field.to_owned(), incoming);
                 let nested = Value::Object(nested_map);
-                if let Some(delta) = cache_dashboard_delta(
-                    &mut conn,
-                    instance_id,
-                    "audio",
-                    &nested,
-                ).await? {
+                if let Some(delta) =
+                    cache_dashboard_delta(&mut conn, instance_id, "audio", &nested).await?
+                {
                     let updated_at = chrono::Utc::now().to_rfc3339();
-                    let _: () = conn.set(format!("streambot:{instance_id}:dashboard:updated_at"), &updated_at).await?;
+                    let _: () = conn
+                        .set(
+                            format!("streambot:{instance_id}:dashboard:updated_at"),
+                            &updated_at,
+                        )
+                        .await?;
                     let outbound = delta.get(field).cloned().unwrap_or(Value::Null);
                     notify_cloud_delta_viewers(
                         state,
@@ -1352,7 +1824,8 @@ async fn handle_streambot_message(
                         "audio",
                         outbound,
                         &updated_at,
-                    ).await;
+                    )
+                    .await;
                 }
             } else if method == "notify_song_request_update" {
                 // Backend 3.0 exposes the complete song-request queue through a
@@ -1361,14 +1834,16 @@ async fn handle_streambot_message(
                 let incoming = value.get("data").cloned().unwrap_or(Value::Null);
                 if let Some(songrequest) = normalize_song_request_payload(&incoming) {
                     let nested = json!({"songrequest": songrequest});
-                    if let Some(delta) = cache_dashboard_delta(
-                        &mut conn,
-                        instance_id,
-                        "music",
-                        &nested,
-                    ).await? {
+                    if let Some(delta) =
+                        cache_dashboard_delta(&mut conn, instance_id, "music", &nested).await?
+                    {
                         let updated_at = chrono::Utc::now().to_rfc3339();
-                        let _: () = conn.set(format!("streambot:{instance_id}:dashboard:updated_at"), &updated_at).await?;
+                        let _: () = conn
+                            .set(
+                                format!("streambot:{instance_id}:dashboard:updated_at"),
+                                &updated_at,
+                            )
+                            .await?;
                         let outbound = delta.get("songrequest").cloned().unwrap_or(Value::Null);
                         notify_cloud_delta_viewers(
                             state,
@@ -1377,7 +1852,8 @@ async fn handle_streambot_message(
                             "music",
                             outbound,
                             &updated_at,
-                        ).await;
+                        )
+                        .await;
                     }
                 }
             } else if method == "notify_variables_update" {
@@ -1387,21 +1863,28 @@ async fn handle_streambot_message(
                 // enabled/query_blocked/query_already_present values immediately
                 // without exposing the complete macro-variable tree.
                 let incoming = value.get("data").cloned().unwrap_or(Value::Null);
-                let songrequest = incoming
-                    .get("songrequest")
-                    .cloned()
-                    .or_else(|| incoming.get("variables").and_then(|v| v.get("songrequest")).cloned());
+                let songrequest = incoming.get("songrequest").cloned().or_else(|| {
+                    incoming
+                        .get("variables")
+                        .and_then(|v| v.get("songrequest"))
+                        .cloned()
+                });
 
-                if let Some(songrequest) = songrequest.as_ref().and_then(normalize_song_request_payload) {
+                if let Some(songrequest) = songrequest
+                    .as_ref()
+                    .and_then(normalize_song_request_payload)
+                {
                     let nested = json!({"songrequest": songrequest});
-                    if let Some(delta) = cache_dashboard_delta(
-                        &mut conn,
-                        instance_id,
-                        "music",
-                        &nested,
-                    ).await? {
+                    if let Some(delta) =
+                        cache_dashboard_delta(&mut conn, instance_id, "music", &nested).await?
+                    {
                         let updated_at = chrono::Utc::now().to_rfc3339();
-                        let _: () = conn.set(format!("streambot:{instance_id}:dashboard:updated_at"), &updated_at).await?;
+                        let _: () = conn
+                            .set(
+                                format!("streambot:{instance_id}:dashboard:updated_at"),
+                                &updated_at,
+                            )
+                            .await?;
                         notify_cloud_delta_viewers(
                             state,
                             instance_id,
@@ -1409,20 +1892,23 @@ async fn handle_streambot_message(
                             "music",
                             delta,
                             &updated_at,
-                        ).await;
+                        )
+                        .await;
                     }
                 }
             } else if method == "notify_macro_update" || method == "notify_macros_update" {
                 let incoming = value.get("data").cloned().unwrap_or(Value::Null);
                 let normalized = normalize_macro_payload(&incoming);
-                if let Some(delta) = cache_dashboard_delta(
-                    &mut conn,
-                    instance_id,
-                    "macros",
-                    &normalized,
-                ).await? {
+                if let Some(delta) =
+                    cache_dashboard_delta(&mut conn, instance_id, "macros", &normalized).await?
+                {
                     let updated_at = chrono::Utc::now().to_rfc3339();
-                    let _: () = conn.set(format!("streambot:{instance_id}:dashboard:updated_at"), &updated_at).await?;
+                    let _: () = conn
+                        .set(
+                            format!("streambot:{instance_id}:dashboard:updated_at"),
+                            &updated_at,
+                        )
+                        .await?;
                     notify_cloud_delta_viewers(
                         state,
                         instance_id,
@@ -1430,19 +1916,22 @@ async fn handle_streambot_message(
                         "macros",
                         delta,
                         &updated_at,
-                    ).await;
+                    )
+                    .await;
                 }
             } else if let Some(section) = cloud_notify_method_section(method) {
                 let incoming_delta = value.get("data").cloned().unwrap_or(Value::Null);
 
-                if let Some(delta) = cache_dashboard_delta(
-                    &mut conn,
-                    instance_id,
-                    section,
-                    &incoming_delta,
-                ).await? {
+                if let Some(delta) =
+                    cache_dashboard_delta(&mut conn, instance_id, section, &incoming_delta).await?
+                {
                     let updated_at = chrono::Utc::now().to_rfc3339();
-                    let _: () = conn.set(format!("streambot:{instance_id}:dashboard:updated_at"), &updated_at).await?;
+                    let _: () = conn
+                        .set(
+                            format!("streambot:{instance_id}:dashboard:updated_at"),
+                            &updated_at,
+                        )
+                        .await?;
 
                     notify_cloud_delta_viewers(
                         state,
@@ -1451,34 +1940,50 @@ async fn handle_streambot_message(
                         section,
                         delta,
                         &updated_at,
-                    ).await;
+                    )
+                    .await;
                 }
             } else if method == "notify_connections_update" {
                 let incoming_delta = value.get("data").cloned().unwrap_or(Value::Null);
                 let key = format!("streambot:{instance_id}:dashboard:connections");
                 if let Some(delta) = cache_json_delta(&mut conn, key, &incoming_delta).await? {
                     let updated_at = chrono::Utc::now().to_rfc3339();
-                    let _: () = conn.set(format!("streambot:{instance_id}:dashboard:updated_at"), &updated_at).await?;
-                    notify_instance(state, instance_id, json!({
-                        "type":"update",
-                        "method":"notify_connections_update",
-                        "instance_id":instance_id,
-                        "data":delta,
-                        "updated_at":updated_at
-                    })).await;
+                    let _: () = conn
+                        .set(
+                            format!("streambot:{instance_id}:dashboard:updated_at"),
+                            &updated_at,
+                        )
+                        .await?;
+                    notify_instance(
+                        state,
+                        instance_id,
+                        json!({
+                            "type":"update",
+                            "method":"notify_connections_update",
+                            "instance_id":instance_id,
+                            "data":delta,
+                            "updated_at":updated_at
+                        }),
+                    )
+                    .await;
                 }
             } else if method == "notify_twitch_user_list" || method == "notify_bootup_stage" {
                 let incoming_delta = value.get("data").cloned().unwrap_or(Value::Null);
                 let key = format!("streambot:{instance_id}:notify:{method}");
                 if let Some(delta) = cache_json_delta(&mut conn, key, &incoming_delta).await? {
                     let updated_at = chrono::Utc::now().to_rfc3339();
-                    notify_instance(state, instance_id, json!({
-                        "type":"update",
-                        "method":method,
-                        "instance_id":instance_id,
-                        "data":delta,
-                        "updated_at":updated_at
-                    })).await;
+                    notify_instance(
+                        state,
+                        instance_id,
+                        json!({
+                            "type":"update",
+                            "method":method,
+                            "instance_id":instance_id,
+                            "data":delta,
+                            "updated_at":updated_at
+                        }),
+                    )
+                    .await;
                     if method == "notify_bootup_stage" {
                         notify_instance_bootup(state, streamer_id, instance_id).await;
                     }
@@ -1488,12 +1993,22 @@ async fn handle_streambot_message(
             }
         }
         "yolobox_preview" => {
-            let mime = value.get("mime").and_then(Value::as_str).unwrap_or("image/jpeg");
+            let mime = value
+                .get("mime")
+                .and_then(Value::as_str)
+                .unwrap_or("image/jpeg");
             if mime != "image/jpeg" && mime != "image/webp" && mime != "image/png" {
-                return Err(AppError::BadRequest("unsupported Yolobox preview mime type".into()));
+                return Err(AppError::BadRequest(
+                    "unsupported Yolobox preview mime type".into(),
+                ));
             }
-            let encoded = value.get("data").and_then(Value::as_str).ok_or_else(|| AppError::BadRequest("yolobox_preview.data is required".into()))?;
-            let bytes = BASE64_STANDARD.decode(encoded).map_err(|_| AppError::BadRequest("invalid base64 Yolobox preview".into()))?;
+            let encoded = value
+                .get("data")
+                .and_then(Value::as_str)
+                .ok_or_else(|| AppError::BadRequest("yolobox_preview.data is required".into()))?;
+            let bytes = BASE64_STANDARD
+                .decode(encoded)
+                .map_err(|_| AppError::BadRequest("invalid base64 Yolobox preview".into()))?;
             if bytes.len() > 2_000_000 {
                 return Err(AppError::BadRequest("Yolobox preview exceeds 2 MB".into()));
             }
@@ -1506,10 +2021,23 @@ async fn handle_streambot_message(
             let old_hash: Option<String> = conn.get(&hash_key).await?;
             if old_hash.as_deref() != Some(hash.as_str()) {
                 let preview_b64 = encoded.to_owned();
-                let _: () = conn.set_ex(format!("streambot:{instance_id}:yolobox_preview:data"), bytes, 30).await?;
-                let _: () = conn.set_ex(format!("streambot:{instance_id}:yolobox_preview:mime"), mime, 30).await?;
+                let _: () = conn
+                    .set_ex(
+                        format!("streambot:{instance_id}:yolobox_preview:data"),
+                        bytes,
+                        30,
+                    )
+                    .await?;
+                let _: () = conn
+                    .set_ex(
+                        format!("streambot:{instance_id}:yolobox_preview:mime"),
+                        mime,
+                        30,
+                    )
+                    .await?;
                 let _: () = conn.set_ex(hash_key, hash, 30).await?;
-                notify_yolobox_preview_viewers(state, streamer_id, instance_id, mime, &preview_b64).await;
+                notify_yolobox_preview_viewers(state, streamer_id, instance_id, mime, &preview_b64)
+                    .await;
             }
         }
         "dashboard_action_result" | "action_result" => {
@@ -1525,7 +2053,8 @@ async fn handle_streambot_message(
                     let key = format!("streambot:{instance_id}:action_request:{request_id_str}");
                     let raw: Option<String> = conn.get(&key).await?;
                     let _: () = conn.del(&key).await?;
-                    if let Some(meta) = raw.and_then(|raw| serde_json::from_str::<Value>(&raw).ok()) {
+                    if let Some(meta) = raw.and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+                    {
                         if section.is_null() {
                             section = meta.get("section").cloned().unwrap_or(Value::Null);
                         }
@@ -1536,38 +2065,50 @@ async fn handle_streambot_message(
                 }
             }
 
-            let success = value.get("success").and_then(Value::as_bool).unwrap_or_else(|| value.get("error").is_none());
+            let success = value
+                .get("success")
+                .and_then(Value::as_bool)
+                .unwrap_or_else(|| value.get("error").is_none());
             let data = value.get("data").cloned().unwrap_or(Value::Null);
             let error = value.get("error").cloned().unwrap_or(Value::Null);
 
-            notify_instance(state, instance_id, json!({
-                "type":"notify_dashboard_action_result",
-                "instance_id":instance_id,
-                "request_id":request_id,
-                "section":section,
-                "action":action,
-                "success":success,
-                "data":data,
-                "error":error
-            })).await;
+            notify_instance(
+                state,
+                instance_id,
+                json!({
+                    "type":"notify_dashboard_action_result",
+                    "instance_id":instance_id,
+                    "request_id":request_id,
+                    "section":section,
+                    "action":action,
+                    "success":success,
+                    "data":data,
+                    "error":error
+                }),
+            )
+            .await;
 
             // Song-request list actions can return the canonical queue directly.
             // Merge it into music.songrequest and publish the dedicated update so
             // panels do not need to wait for a later music refresh.
-            if success && matches!(
-                action.as_str(),
-                Some("music.song_requests.list") | Some("music_song_requests")
-            ) {
+            if success
+                && matches!(
+                    action.as_str(),
+                    Some("music.song_requests.list") | Some("music_song_requests")
+                )
+            {
                 if let Some(songrequest) = normalize_song_request_payload(&data) {
                     let nested = json!({"songrequest": songrequest});
-                    if let Some(delta) = cache_dashboard_delta(
-                        &mut conn,
-                        instance_id,
-                        "music",
-                        &nested,
-                    ).await? {
+                    if let Some(delta) =
+                        cache_dashboard_delta(&mut conn, instance_id, "music", &nested).await?
+                    {
                         let updated_at = chrono::Utc::now().to_rfc3339();
-                        let _: () = conn.set(format!("streambot:{instance_id}:dashboard:updated_at"), &updated_at).await?;
+                        let _: () = conn
+                            .set(
+                                format!("streambot:{instance_id}:dashboard:updated_at"),
+                                &updated_at,
+                            )
+                            .await?;
                         let outbound = delta.get("songrequest").cloned().unwrap_or(Value::Null);
                         notify_cloud_delta_viewers(
                             state,
@@ -1576,7 +2117,8 @@ async fn handle_streambot_message(
                             "music",
                             outbound,
                             &updated_at,
-                        ).await;
+                        )
+                        .await;
                     }
                 }
             }
@@ -1585,12 +2127,17 @@ async fn handle_streambot_message(
             // This makes the result usable by the Twitch user card without coupling
             // it to the generic action-result handler.
             if success && action.as_str() == Some("twitch_user_info") {
-                notify_instance(state, instance_id, json!({
-                    "type":"update",
-                    "method":"notify_twitch_user_info",
-                    "instance_id":instance_id,
-                    "data":data
-                })).await;
+                notify_instance(
+                    state,
+                    instance_id,
+                    json!({
+                        "type":"update",
+                        "method":"notify_twitch_user_info",
+                        "instance_id":instance_id,
+                        "data":data
+                    }),
+                )
+                .await;
             }
         }
         "cava" | "music_cava" | "notify_music_cava" => {
@@ -1602,14 +2149,15 @@ async fn handle_streambot_message(
         "webcam_camera_removed" => remove_webcam_camera(state, instance_id, &value).await?,
         "hello" | "heartbeat" => {}
         _ => {
-            let _: () = conn.set(
-                format!("streambot:{instance_id}:last_message"),
-                text,
-            ).await?;
+            let _: () = conn
+                .set(format!("streambot:{instance_id}:last_message"), text)
+                .await?;
         }
     }
 
-    let _: () = conn.set_ex(format!("streambot:{instance_id}:online"), "1", 30).await?;
+    let _: () = conn
+        .set_ex(format!("streambot:{instance_id}:online"), "1", 30)
+        .await?;
     sqlx::query("UPDATE streambot_instances SET last_seen_at=NOW() WHERE id=$1 AND streamer_id=$2")
         .bind(instance_id)
         .bind(streamer_id)
@@ -1632,52 +2180,69 @@ fn normalize_song_request_payload(value: &Value) -> Option<Value> {
         if let Some(queue) = source_map.get("queue").and_then(Value::as_array) {
             let title_map = source_map.get("title_map").and_then(Value::as_object);
             let current_url = source_map.get("current_url").and_then(Value::as_str);
-            let current_index = source_map.get("queue_position").and_then(Value::as_u64).unwrap_or(0) as usize;
+            let current_index = source_map
+                .get("queue_position")
+                .and_then(Value::as_u64)
+                .unwrap_or(0) as usize;
 
-            let items = queue.iter().enumerate().map(|(index, item)| {
-                if let Some(item_map) = item.as_object() {
-                    let mut normalized = item_map.clone();
-                    normalized.entry("index").or_insert_with(|| json!(index));
-                    let item_url = normalized.get("url").and_then(Value::as_str).map(str::to_owned);
-                    if !normalized.contains_key("id") {
-                        if let Some(url) = item_url.as_deref() {
-                            normalized.insert("id".into(), json!(url));
-                        }
-                    }
-                    if !normalized.contains_key("title") {
-                        if let Some(url) = item_url.as_deref() {
-                            if let Some(title) = title_map.and_then(|map| map.get(url)) {
-                                normalized.insert("title".into(), title.clone());
+            let items = queue
+                .iter()
+                .enumerate()
+                .map(|(index, item)| {
+                    if let Some(item_map) = item.as_object() {
+                        let mut normalized = item_map.clone();
+                        normalized.entry("index").or_insert_with(|| json!(index));
+                        let item_url = normalized
+                            .get("url")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned);
+                        if !normalized.contains_key("id") {
+                            if let Some(url) = item_url.as_deref() {
+                                normalized.insert("id".into(), json!(url));
                             }
                         }
+                        if !normalized.contains_key("title") {
+                            if let Some(url) = item_url.as_deref() {
+                                if let Some(title) = title_map.and_then(|map| map.get(url)) {
+                                    normalized.insert("title".into(), title.clone());
+                                }
+                            }
+                        }
+                        if !normalized.contains_key("current") {
+                            let current =
+                                item_url.as_deref() == current_url || index == current_index;
+                            normalized.insert("current".into(), json!(current));
+                        }
+                        Value::Object(normalized)
+                    } else {
+                        let url = item.as_str().unwrap_or_default();
+                        let title = title_map
+                            .and_then(|map| map.get(url))
+                            .cloned()
+                            .unwrap_or(Value::Null);
+                        json!({
+                            "id": url,
+                            "index": index,
+                            "url": url,
+                            "title": title,
+                            "current": current_url == Some(url) || index == current_index
+                        })
                     }
-                    if !normalized.contains_key("current") {
-                        let current = item_url.as_deref() == current_url
-                            || index == current_index;
-                        normalized.insert("current".into(), json!(current));
-                    }
-                    Value::Object(normalized)
-                } else {
-                    let url = item.as_str().unwrap_or_default();
-                    let title = title_map.and_then(|map| map.get(url)).cloned().unwrap_or(Value::Null);
-                    json!({
-                        "id": url,
-                        "index": index,
-                        "url": url,
-                        "title": title,
-                        "current": current_url == Some(url) || index == current_index
-                    })
-                }
-            }).collect::<Vec<_>>();
+                })
+                .collect::<Vec<_>>();
             out.insert("items".into(), Value::Array(items));
         }
     }
 
     if !out.contains_key("total") {
         let total = source_map.get("queue_length").cloned().or_else(|| {
-            out.get("items").and_then(Value::as_array).map(|items| json!(items.len()))
+            out.get("items")
+                .and_then(Value::as_array)
+                .map(|items| json!(items.len()))
         });
-        if let Some(total) = total { out.insert("total".into(), total); }
+        if let Some(total) = total {
+            out.insert("total".into(), total);
+        }
     }
     if !out.contains_key("current_index") {
         if let Some(index) = source_map.get("queue_position") {
@@ -1695,7 +2260,9 @@ fn cloud_notify_method_section(method: &str) -> Option<&'static str> {
         "notify_interactions_update" | "interactions" => Some("interactions"),
         "notify_auto_macros_update" | "auto_macros" => Some("auto_macros"),
         "notify_macro_update" | "notify_macros_update" | "macros" => Some("macros"),
-        "notify_channel_point_update" | "notify_channel_points_update" | "channel_points" => Some("channel_points"),
+        "notify_channel_point_update" | "notify_channel_points_update" | "channel_points" => {
+            Some("channel_points")
+        }
         "notify_rotating_scene_update" | "rotating_scene" => Some("rotating_scene"),
         "notify_audio_update" | "notify_audio_outputs_update" | "audio" => Some("audio"),
         "notify_obs_update" | "obs" => Some("obs"),
@@ -1823,7 +2390,11 @@ fn changed_key_delta(current: &Value, incoming: &Value) -> Option<Value> {
                 }
             }
 
-            if out.is_empty() { None } else { Some(Value::Object(out)) }
+            if out.is_empty() {
+                None
+            } else {
+                Some(Value::Object(out))
+            }
         }
         _ if current == incoming => None,
         _ => Some(incoming.clone()),
@@ -1848,7 +2419,11 @@ fn changed_key_delta_full(current: &Value, next: &Value) -> Option<Value> {
                 }
             }
 
-            if out.is_empty() { None } else { Some(Value::Object(out)) }
+            if out.is_empty() {
+                None
+            } else {
+                Some(Value::Object(out))
+            }
         }
         _ if current == next => None,
         _ => Some(next.clone()),
@@ -1889,14 +2464,22 @@ fn apply_changed_key_delta(target: &mut Value, delta: &Value) {
 pub fn moderator_map_contains(value: &Value, twitch_user_id: &str) -> bool {
     match value {
         Value::Array(items) => items.iter().any(|item| {
-            item.get("twitch_user_id").or_else(|| item.get("user_id")).or_else(|| item.get("id"))
-                .and_then(Value::as_str) == Some(twitch_user_id)
+            item.get("twitch_user_id")
+                .or_else(|| item.get("user_id"))
+                .or_else(|| item.get("id"))
+                .and_then(Value::as_str)
+                == Some(twitch_user_id)
         }),
         Value::Object(map) => {
-            if map.contains_key(twitch_user_id) { return true; }
+            if map.contains_key(twitch_user_id) {
+                return true;
+            }
             map.values().any(|item| {
-                item.get("twitch_user_id").or_else(|| item.get("user_id")).or_else(|| item.get("id"))
-                    .and_then(Value::as_str) == Some(twitch_user_id)
+                item.get("twitch_user_id")
+                    .or_else(|| item.get("user_id"))
+                    .or_else(|| item.get("id"))
+                    .and_then(Value::as_str)
+                    == Some(twitch_user_id)
             })
         }
         _ => false,
@@ -1905,7 +2488,9 @@ pub fn moderator_map_contains(value: &Value, twitch_user_id: &str) -> bool {
 
 pub async fn load_moderator_map(state: &AppState, instance_id: Uuid) -> Result<Value, AppError> {
     let mut conn = state.valkey.get_multiplexed_async_connection().await?;
-    let raw: Option<String> = conn.get(format!("streambot:{instance_id}:moderators")).await?;
+    let raw: Option<String> = conn
+        .get(format!("streambot:{instance_id}:moderators"))
+        .await?;
     match raw {
         Some(raw) => serde_json::from_str(&raw).map_err(|e| AppError::Internal(e.into())),
         None => Ok(json!([])),
@@ -1913,7 +2498,8 @@ pub async fn load_moderator_map(state: &AppState, instance_id: Uuid) -> Result<V
 }
 
 fn normalize_macro_payload(value: &Value) -> Value {
-    value.get("macros")
+    value
+        .get("macros")
         .filter(|macros| macros.is_object())
         .cloned()
         .unwrap_or_else(|| value.clone())
@@ -1922,30 +2508,47 @@ fn normalize_macro_payload(value: &Value) -> Value {
 fn sanitize_dashboard_section(section: &str, value: &Value) -> Value {
     match section {
         "macros" => {
-            let Some(macros) = value.as_object() else { return json!({}); };
+            let Some(macros) = value.as_object() else {
+                return json!({});
+            };
             let mut out = serde_json::Map::new();
             for (key, macro_value) in macros {
                 if macro_value.is_null() {
                     out.insert(key.clone(), Value::Null);
                     continue;
                 }
-                if macro_value.get("hide_from_cloud").and_then(Value::as_bool).unwrap_or(false) {
+                if macro_value
+                    .get("hide_from_cloud")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false)
+                {
                     // A hidden macro must never be persisted or exposed by cloud.
                     // A null tombstone also removes an older cached copy.
                     out.insert(key.clone(), Value::Null);
                     continue;
                 }
-                let name = macro_value.get("name").and_then(Value::as_str).unwrap_or(key);
-                let description = macro_value.get("description").and_then(Value::as_str).unwrap_or("");
-                out.insert(key.clone(), json!({
-                    "name": name,
-                    "description": description
-                }));
+                let name = macro_value
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .unwrap_or(key);
+                let description = macro_value
+                    .get("description")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                out.insert(
+                    key.clone(),
+                    json!({
+                        "name": name,
+                        "description": description
+                    }),
+                );
             }
             Value::Object(out)
         }
         "music" => {
-            let Some(obj) = value.as_object() else { return value.clone(); };
+            let Some(obj) = value.as_object() else {
+                return value.clone();
+            };
             let mut out = obj.clone();
             out.remove("path");
             if let Some(Value::Object(thumbnail)) = out.get_mut("thumbnail") {
@@ -1954,13 +2557,22 @@ fn sanitize_dashboard_section(section: &str, value: &Value) -> Value {
             Value::Object(out)
         }
         "auto_macros" => {
-            let Some(items) = value.as_array() else { return value.clone(); };
-            Value::Array(items.iter().map(|item| {
-                let Some(obj) = item.as_object() else { return item.clone(); };
-                let mut out = obj.clone();
-                out.remove("file");
-                Value::Object(out)
-            }).collect())
+            let Some(items) = value.as_array() else {
+                return value.clone();
+            };
+            Value::Array(
+                items
+                    .iter()
+                    .map(|item| {
+                        let Some(obj) = item.as_object() else {
+                            return item.clone();
+                        };
+                        let mut out = obj.clone();
+                        out.remove("file");
+                        Value::Object(out)
+                    })
+                    .collect(),
+            )
         }
         "channel_points" => strip_keys_recursive(value, &["file"]),
         _ => value.clone(),
@@ -1972,35 +2584,64 @@ fn strip_keys_recursive(value: &Value, keys: &[&str]) -> Value {
         Value::Object(map) => {
             let mut out = serde_json::Map::new();
             for (key, child) in map {
-                if keys.iter().any(|blocked| key == blocked) { continue; }
+                if keys.iter().any(|blocked| key == blocked) {
+                    continue;
+                }
                 out.insert(key.clone(), strip_keys_recursive(child, keys));
             }
             Value::Object(out)
         }
-        Value::Array(items) => Value::Array(items.iter().map(|item| strip_keys_recursive(item, keys)).collect()),
+        Value::Array(items) => Value::Array(
+            items
+                .iter()
+                .map(|item| strip_keys_recursive(item, keys))
+                .collect(),
+        ),
         _ => value.clone(),
     }
 }
 
-
 /// Users that see an instance in their instance list (owner + moderators).
 async fn instance_audience(state: &AppState, streamer_id: Uuid, instance_id: Uuid) -> Vec<String> {
-    let owner: Option<String> = sqlx::query_scalar("SELECT twitch_user_id FROM streamers WHERE id=$1")
-        .bind(streamer_id).fetch_optional(&state.db).await.ok().flatten();
+    let owner: Option<String> =
+        sqlx::query_scalar("SELECT twitch_user_id FROM streamers WHERE id=$1")
+            .bind(streamer_id)
+            .fetch_optional(&state.db)
+            .await
+            .ok()
+            .flatten();
     let mut recipients = Vec::new();
-    if let Some(owner) = owner { recipients.push(owner); }
+    if let Some(owner) = owner {
+        recipients.push(owner);
+    }
     if let Ok(Value::Array(items)) = load_moderator_map(state, instance_id).await {
         for item in items {
-            if let Some(id) = item.get("twitch_user_id").or_else(|| item.get("user_id")).or_else(|| item.get("id")).and_then(Value::as_str) { recipients.push(id.to_owned()); }
+            if let Some(id) = item
+                .get("twitch_user_id")
+                .or_else(|| item.get("user_id"))
+                .or_else(|| item.get("id"))
+                .and_then(Value::as_str)
+            {
+                recipients.push(id.to_owned());
+            }
         }
     }
-    recipients.sort(); recipients.dedup();
+    recipients.sort();
+    recipients.dedup();
     recipients
 }
 
-async fn notify_instance_presence(state: &AppState, streamer_id: Uuid, instance_id: Uuid, online: bool) {
-    let message = json!({"type":"notify_instance_presence","instance_id":instance_id,"online":online});
-    for user_id in instance_audience(state, streamer_id, instance_id).await { notify_user(state, &user_id, message.clone()).await; }
+async fn notify_instance_presence(
+    state: &AppState,
+    streamer_id: Uuid,
+    instance_id: Uuid,
+    online: bool,
+) {
+    let message =
+        json!({"type":"notify_instance_presence","instance_id":instance_id,"online":online});
+    for user_id in instance_audience(state, streamer_id, instance_id).await {
+        notify_user(state, &user_id, message.clone()).await;
+    }
     notify_instance(state, instance_id, message).await;
 }
 
@@ -2013,32 +2654,58 @@ async fn publish_startup(
     startup: &Value,
 ) -> Result<(), AppError> {
     let key = format!("streambot:{instance_id}:notify:{STARTUP_METHOD}");
-    if cache_json_full_with_delta(conn, key, startup).await?.is_none() {
+    if cache_json_full_with_delta(conn, key, startup)
+        .await?
+        .is_none()
+    {
         return Ok(());
     }
 
-    notify_instance(state, instance_id, json!({
-        "type": "update",
-        "method": STARTUP_METHOD,
-        "instance_id": instance_id,
-        "data": startup,
-    })).await;
-    notify_users(state, instance_audience(state, streamer_id, instance_id).await, json!({
-        "type": "notify_instance_startup",
-        "instance_id": instance_id,
-        "startup": startup,
-    })).await;
+    notify_instance(
+        state,
+        instance_id,
+        json!({
+            "type": "update",
+            "method": STARTUP_METHOD,
+            "instance_id": instance_id,
+            "data": startup,
+        }),
+    )
+    .await;
+    notify_users(
+        state,
+        instance_audience(state, streamer_id, instance_id).await,
+        json!({
+            "type": "notify_instance_startup",
+            "instance_id": instance_id,
+            "startup": startup,
+        }),
+    )
+    .await;
     Ok(())
 }
 
 /// Sends the full cached boot progress of an instance to everyone who sees it
 /// in their instance list (dashboard), not only to open instance pages.
 async fn notify_instance_bootup(state: &AppState, streamer_id: Uuid, instance_id: Uuid) {
-    let Ok(mut conn) = state.valkey.get_multiplexed_async_connection().await else { return; };
-    let raw: Option<String> = conn.get(format!("streambot:{instance_id}:notify:notify_bootup_stage")).await.ok().flatten();
-    let Some(bootup) = raw.and_then(|v| serde_json::from_str::<Value>(&v).ok()) else { return; };
-    let message = json!({"type":"notify_instance_bootup","instance_id":instance_id,"bootup":bootup});
-    for user_id in instance_audience(state, streamer_id, instance_id).await { notify_user(state, &user_id, message.clone()).await; }
+    let Ok(mut conn) = state.valkey.get_multiplexed_async_connection().await else {
+        return;
+    };
+    let raw: Option<String> = conn
+        .get(format!(
+            "streambot:{instance_id}:notify:notify_bootup_stage"
+        ))
+        .await
+        .ok()
+        .flatten();
+    let Some(bootup) = raw.and_then(|v| serde_json::from_str::<Value>(&v).ok()) else {
+        return;
+    };
+    let message =
+        json!({"type":"notify_instance_bootup","instance_id":instance_id,"bootup":bootup});
+    for user_id in instance_audience(state, streamer_id, instance_id).await {
+        notify_user(state, &user_id, message.clone()).await;
+    }
 }
 
 async fn notify_cloud_delta_viewers(
@@ -2049,14 +2716,19 @@ async fn notify_cloud_delta_viewers(
     data: Value,
     updated_at: &str,
 ) {
-    notify_instance(state, instance_id, json!({
-        "type":"update",
-        "method":method,
-        "instance_id":instance_id,
-        "section":section,
-        "data":data,
-        "updated_at":updated_at
-    })).await;
+    notify_instance(
+        state,
+        instance_id,
+        json!({
+            "type":"update",
+            "method":method,
+            "instance_id":instance_id,
+            "section":section,
+            "data":data,
+            "updated_at":updated_at
+        }),
+    )
+    .await;
 }
 
 async fn notify_dashboard_meta_delta(
@@ -2065,22 +2737,38 @@ async fn notify_dashboard_meta_delta(
     data: Value,
     updated_at: &str,
 ) {
-    notify_instance(state, instance_id, json!({
-        "type":"update",
-        "method":"notify_dashboard_meta_update",
-        "instance_id":instance_id,
-        "data":data,
-        "updated_at":updated_at
-    })).await;
+    notify_instance(
+        state,
+        instance_id,
+        json!({
+            "type":"update",
+            "method":"notify_dashboard_meta_update",
+            "instance_id":instance_id,
+            "data":data,
+            "updated_at":updated_at
+        }),
+    )
+    .await;
 }
 
-async fn notify_yolobox_preview_viewers(state: &AppState, _streamer_id: Uuid, instance_id: Uuid, mime: &str, data: &str) {
-    notify_instance(state, instance_id, json!({
-        "type":"notify_yolobox_preview",
-        "instance_id":instance_id,
-        "mime":mime,
-        "data":data
-    })).await;
+async fn notify_yolobox_preview_viewers(
+    state: &AppState,
+    _streamer_id: Uuid,
+    instance_id: Uuid,
+    mime: &str,
+    data: &str,
+) {
+    notify_instance(
+        state,
+        instance_id,
+        json!({
+            "type":"notify_yolobox_preview",
+            "instance_id":instance_id,
+            "mime":mime,
+            "data":data
+        }),
+    )
+    .await;
 }
 
 pub fn sha256(value: &str) -> String {
@@ -2102,7 +2790,10 @@ mod tests {
     // Hashes are persisted, so the encoding must stay lowercase hex.
     #[test]
     fn sha256_is_lowercase_hex() {
-        assert_eq!(sha256("abc"), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+        assert_eq!(
+            sha256("abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
     }
 
     #[test]
@@ -2113,10 +2804,13 @@ mod tests {
             {"twitch_user_id":"3","login":"away","display_name":"Away"}
         ]);
         // 99 is the owner: connected, but not a moderator.
-        assert_eq!(connected_moderators(&list, &["99", "1", "2"]), [
-            json!({"twitch_user_id":"2","login":"adam","display_name":"adam"}),
-            json!({"twitch_user_id":"1","login":"zoe","display_name":"Zoe"}),
-        ]);
+        assert_eq!(
+            connected_moderators(&list, &["99", "1", "2"]),
+            [
+                json!({"twitch_user_id":"2","login":"adam","display_name":"adam"}),
+                json!({"twitch_user_id":"1","login":"zoe","display_name":"Zoe"}),
+            ]
+        );
         assert!(connected_moderators(&list, &[]).is_empty());
         assert!(connected_moderators(&Value::Null, &["1"]).is_empty());
     }
@@ -2124,9 +2818,12 @@ mod tests {
     #[test]
     fn moderators_keyed_by_id_and_missing_names_work() {
         let map = json!({"5":{"login":"kim"},"6":{}});
-        assert_eq!(connected_moderators(&map, &["5", "6"]), [
-            json!({"twitch_user_id":"6","login":"","display_name":"6"}),
-            json!({"twitch_user_id":"5","login":"kim","display_name":"kim"}),
-        ]);
+        assert_eq!(
+            connected_moderators(&map, &["5", "6"]),
+            [
+                json!({"twitch_user_id":"6","login":"","display_name":"6"}),
+                json!({"twitch_user_id":"5","login":"kim","display_name":"kim"}),
+            ]
+        );
     }
 }

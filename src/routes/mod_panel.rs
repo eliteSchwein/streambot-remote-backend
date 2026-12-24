@@ -31,7 +31,10 @@ struct InstanceRow {
     streamer_display_name: String,
 }
 
-pub(crate) async fn websocket_instances(app: &AppState, session: &Session) -> Result<Value, AppError> {
+pub(crate) async fn websocket_instances(
+    app: &AppState,
+    session: &Session,
+) -> Result<Value, AppError> {
     let rows: Vec<InstanceRow> = sqlx::query_as(
         r#"
         SELECT i.id, i.streamer_id, i.name,
@@ -40,16 +43,24 @@ pub(crate) async fn websocket_instances(app: &AppState, session: &Session) -> Re
         JOIN streamers s ON s.id=i.streamer_id
         ORDER BY s.display_name, i.name
         "#,
-    ).fetch_all(&app.db).await?;
+    )
+    .fetch_all(&app.db)
+    .await?;
     let connections = app.streambot_connections.read().await;
     let mut conn = app.valkey.get_multiplexed_async_connection().await?;
     let mut output = Vec::new();
     for row in rows {
         if let Some(role) = access_role(app, session, row.streamer_id, row.id).await? {
-            let startup_raw: Option<String> = conn.get(format!("streambot:{}:notify:{STARTUP_METHOD}", row.id)).await?;
+            let startup_raw: Option<String> = conn
+                .get(format!("streambot:{}:notify:{STARTUP_METHOD}", row.id))
+                .await?;
             let startup = startup_raw.and_then(|v| serde_json::from_str::<Value>(&v).ok());
-            let bootup_raw: Option<String> = conn.get(format!("streambot:{}:notify:notify_bootup_stage", row.id)).await?;
-            let bootup = bootup_raw.and_then(|v| serde_json::from_str::<Value>(&v).ok()).unwrap_or(Value::Null);
+            let bootup_raw: Option<String> = conn
+                .get(format!("streambot:{}:notify:notify_bootup_stage", row.id))
+                .await?;
+            let bootup = bootup_raw
+                .and_then(|v| serde_json::from_str::<Value>(&v).ok())
+                .unwrap_or(Value::Null);
             output.push(json!({
                 "id": row.id,
                 "streamer_id": row.streamer_id,
@@ -66,25 +77,49 @@ pub(crate) async fn websocket_instances(app: &AppState, session: &Session) -> Re
     Ok(Value::Array(output))
 }
 
-pub(crate) async fn websocket_dashboard(app: &AppState, session: &Session, instance_id: Uuid) -> Result<Value, AppError> {
+pub(crate) async fn websocket_dashboard(
+    app: &AppState,
+    session: &Session,
+    instance_id: Uuid,
+) -> Result<Value, AppError> {
     let role = require_access(app, session, instance_id).await?;
     let mut conn = app.valkey.get_multiplexed_async_connection().await?;
     let mut sections = Map::new();
     for section in DASHBOARD_SECTIONS {
-        let raw: Option<String> = conn.get(format!("streambot:{instance_id}:dashboard:{section}")).await?;
-        sections.insert(section.to_owned(), raw.and_then(|v| serde_json::from_str(&v).ok()).unwrap_or(Value::Null));
+        let raw: Option<String> = conn
+            .get(format!("streambot:{instance_id}:dashboard:{section}"))
+            .await?;
+        sections.insert(
+            section.to_owned(),
+            raw.and_then(|v| serde_json::from_str(&v).ok())
+                .unwrap_or(Value::Null),
+        );
     }
-    let updated_at: Option<String> = conn.get(format!("streambot:{instance_id}:dashboard:updated_at")).await?;
-    let version: Option<String> = conn.get(format!("streambot:{instance_id}:dashboard:version")).await?;
-    let connections_raw: Option<String> = conn.get(format!("streambot:{instance_id}:dashboard:connections")).await?;
-    let connections = connections_raw.and_then(|v| serde_json::from_str(&v).ok()).unwrap_or(Value::Null);
+    let updated_at: Option<String> = conn
+        .get(format!("streambot:{instance_id}:dashboard:updated_at"))
+        .await?;
+    let version: Option<String> = conn
+        .get(format!("streambot:{instance_id}:dashboard:version"))
+        .await?;
+    let connections_raw: Option<String> = conn
+        .get(format!("streambot:{instance_id}:dashboard:connections"))
+        .await?;
+    let connections = connections_raw
+        .and_then(|v| serde_json::from_str(&v).ok())
+        .unwrap_or(Value::Null);
 
     // Non-dashboard notify state that the cloud panel must be able to reconstruct
     // after reconnecting. Keep this separate from dashboard sections so new
     // notify payloads do not have to masquerade as cards/sections.
     let mut notifications = Map::new();
-    for method in ["notify_twitch_user_list", STARTUP_METHOD, "notify_bootup_stage"] {
-        let raw: Option<String> = conn.get(format!("streambot:{instance_id}:notify:{method}")).await?;
+    for method in [
+        "notify_twitch_user_list",
+        STARTUP_METHOD,
+        "notify_bootup_stage",
+    ] {
+        let raw: Option<String> = conn
+            .get(format!("streambot:{instance_id}:notify:{method}"))
+            .await?;
         if let Some(value) = raw.and_then(|v| serde_json::from_str(&v).ok()) {
             notifications.insert(method.to_owned(), value);
         }
@@ -102,11 +137,22 @@ pub(crate) async fn websocket_dashboard(app: &AppState, session: &Session, insta
     }))
 }
 
-
-pub(crate) async fn websocket_dashboard_action(app: &AppState, session: &Session, instance_id: Uuid, section: &str, action: &str, payload: Value, request_id: Uuid) -> Result<(), AppError> {
+pub(crate) async fn websocket_dashboard_action(
+    app: &AppState,
+    session: &Session,
+    instance_id: Uuid,
+    section: &str,
+    action: &str,
+    payload: Value,
+    request_id: Uuid,
+) -> Result<(), AppError> {
     let role = require_access(app, session, instance_id).await?;
-    if !valid_dashboard_section(section) && section != "twitch" && section != "twitch_users" { return Err(AppError::NotFound); }
-    if action.trim().is_empty() { return Err(AppError::BadRequest("action cannot be empty".into())); }
+    if !valid_dashboard_section(section) && section != "twitch" && section != "twitch_users" {
+        return Err(AppError::NotFound);
+    }
+    if action.trim().is_empty() {
+        return Err(AppError::BadRequest("action cannot be empty".into()));
+    }
 
     // Promotions are intentionally not exposed through the cloud panel.
     // Adding moderators/VIPs must be done directly on Twitch/local Streambot.
@@ -124,18 +170,25 @@ pub(crate) async fn websocket_dashboard_action(app: &AppState, session: &Session
             }
         }
     }
-    let sender = app.streambot_connections.read().await.get(&instance_id).cloned()
+    let sender = app
+        .streambot_connections
+        .read()
+        .await
+        .get(&instance_id)
+        .cloned()
         .ok_or_else(|| AppError::BadRequest("Streambot instance is offline".into()))?;
     // Backend 3.0 action_result messages only contain request_id/success/data.
     // Persist the originating section/action briefly so the cloud can restore
     // that metadata when the result comes back and the panel can route it.
     let mut conn = app.valkey.get_multiplexed_async_connection().await?;
     let request_meta = json!({"section":section,"action":action}).to_string();
-    let _: () = conn.set_ex(
-        format!("streambot:{instance_id}:action_request:{request_id}"),
-        request_meta,
-        120,
-    ).await?;
+    let _: () = conn
+        .set_ex(
+            format!("streambot:{instance_id}:action_request:{request_id}"),
+            request_meta,
+            120,
+        )
+        .await?;
 
     let command = json!({
         "type":"dashboard_action",
@@ -144,8 +197,12 @@ pub(crate) async fn websocket_dashboard_action(app: &AppState, session: &Session
         "action":action,
         "payload":payload,
         "requested_by":{"twitch_user_id":session.twitch_user_id,"login":session.login}
-    }).to_string();
-    sender.send(axum::extract::ws::Message::Text(command.into())).await.map_err(|_| AppError::BadRequest("Streambot instance disconnected".into()))?;
+    })
+    .to_string();
+    sender
+        .send(axum::extract::ws::Message::Text(command.into()))
+        .await
+        .map_err(|_| AppError::BadRequest("Streambot instance disconnected".into()))?;
     Ok(())
 }
 
@@ -253,9 +310,15 @@ async fn instance_streamer_id(app: &AppState, instance_id: Uuid) -> Result<Uuid,
         .ok_or(AppError::NotFound)
 }
 
-pub(crate) async fn require_access(app: &AppState, session: &Session, instance_id: Uuid) -> Result<String, AppError> {
+pub(crate) async fn require_access(
+    app: &AppState,
+    session: &Session,
+    instance_id: Uuid,
+) -> Result<String, AppError> {
     let streamer_id = instance_streamer_id(app, instance_id).await?;
-    access_role(app, session, streamer_id, instance_id).await?.ok_or(AppError::Forbidden)
+    access_role(app, session, streamer_id, instance_id)
+        .await?
+        .ok_or(AppError::Forbidden)
 }
 
 async fn access_role(
