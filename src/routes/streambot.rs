@@ -387,29 +387,28 @@ async fn handle_user_socket(state: AppState, socket: WebSocket, session: Session
             if let Ok(Some(raw)) = conn
                 .get::<_, Option<String>>(format!("streambot_registration:{id}"))
                 .await
+                && let Ok(req) = serde_json::from_str::<RegistrationRequest>(&raw)
             {
-                if let Ok(req) = serde_json::from_str::<RegistrationRequest>(&raw) {
-                    let remaining_seconds: u64 = conn
-                        .ttl(format!("streambot_registration:{id}"))
-                        .await
-                        .ok()
-                        .and_then(|ttl: i64| (ttl > 0).then_some(ttl as u64))
-                        .unwrap_or(0);
-                    let progress = registration_progress_percent(remaining_seconds);
-                    let msg = json!({
-                        "type":"notify_streambot_registration",
-                        "status":"pending",
-                        "pairing_id":id,
-                        "name":req.name,
-                        "twitch_login":req.twitch_login,
-                        "pin":req.pin,
-                        "expires_in":remaining_seconds,
-                        "remaining_seconds":remaining_seconds,
-                        "progress":progress
-                    })
-                    .to_string();
-                    let _ = sender.send(Message::Text(msg.into())).await;
-                }
+                let remaining_seconds: u64 = conn
+                    .ttl(format!("streambot_registration:{id}"))
+                    .await
+                    .ok()
+                    .and_then(|ttl: i64| (ttl > 0).then_some(ttl as u64))
+                    .unwrap_or(0);
+                let progress = registration_progress_percent(remaining_seconds);
+                let msg = json!({
+                    "type":"notify_streambot_registration",
+                    "status":"pending",
+                    "pairing_id":id,
+                    "name":req.name,
+                    "twitch_login":req.twitch_login,
+                    "pin":req.pin,
+                    "expires_in":remaining_seconds,
+                    "remaining_seconds":remaining_seconds,
+                    "progress":progress
+                })
+                .to_string();
+                let _ = sender.send(Message::Text(msg.into())).await;
             }
         }
     }
@@ -433,10 +432,9 @@ async fn handle_user_socket(state: AppState, socket: WebSocket, session: Session
                         let reply =
                             json!({"type":"notify_error","error":error.to_string()}).to_string();
                         if let Some(list) = state.user_connections.read().await.get(&twitch_user_id)
+                            && let Some(tx) = list.last()
                         {
-                            if let Some(tx) = list.last() {
-                                let _ = tx.try_send(reply);
-                            }
+                            let _ = tx.try_send(reply);
                         }
                     }
                 }
@@ -1541,17 +1539,16 @@ async fn handle_streambot_message(
                 if let Some(outputs) = map.get("notify_audio_outputs_update") {
                     audio_full.insert("outputs".into(), outputs.clone());
                 }
-                if !audio_full.is_empty() {
-                    if let Some(delta) = cache_dashboard_full_with_delta(
+                if !audio_full.is_empty()
+                    && let Some(delta) = cache_dashboard_full_with_delta(
                         &mut conn,
                         instance_id,
                         "audio",
                         &Value::Object(audio_full),
                     )
                     .await?
-                    {
-                        changed_sections.push(("audio".to_owned(), delta));
-                    }
+                {
+                    changed_sections.push(("audio".to_owned(), delta));
                 }
 
                 // Macro updates in Backend 3.0 use notify_macro_update and may
@@ -2048,19 +2045,19 @@ async fn handle_streambot_message(
             // Backend 3.0 intentionally keeps action_result small and only sends
             // request_id/success/data. Recover the originating action metadata from
             // Valkey so the remote panel can identify results such as twitch_user_info.
-            if (section.is_null() || action.is_null()) && !request_id.is_null() {
-                if let Some(request_id_str) = request_id.as_str() {
-                    let key = format!("streambot:{instance_id}:action_request:{request_id_str}");
-                    let raw: Option<String> = conn.get(&key).await?;
-                    let _: () = conn.del(&key).await?;
-                    if let Some(meta) = raw.and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
-                    {
-                        if section.is_null() {
-                            section = meta.get("section").cloned().unwrap_or(Value::Null);
-                        }
-                        if action.is_null() {
-                            action = meta.get("action").cloned().unwrap_or(Value::Null);
-                        }
+            if (section.is_null() || action.is_null())
+                && !request_id.is_null()
+                && let Some(request_id_str) = request_id.as_str()
+            {
+                let key = format!("streambot:{instance_id}:action_request:{request_id_str}");
+                let raw: Option<String> = conn.get(&key).await?;
+                let _: () = conn.del(&key).await?;
+                if let Some(meta) = raw.and_then(|raw| serde_json::from_str::<Value>(&raw).ok()) {
+                    if section.is_null() {
+                        section = meta.get("section").cloned().unwrap_or(Value::Null);
+                    }
+                    if action.is_null() {
+                        action = meta.get("action").cloned().unwrap_or(Value::Null);
                     }
                 }
             }
@@ -2096,30 +2093,29 @@ async fn handle_streambot_message(
                     action.as_str(),
                     Some("music.song_requests.list") | Some("music_song_requests")
                 )
+                && let Some(songrequest) = normalize_song_request_payload(&data)
             {
-                if let Some(songrequest) = normalize_song_request_payload(&data) {
-                    let nested = json!({"songrequest": songrequest});
-                    if let Some(delta) =
-                        cache_dashboard_delta(&mut conn, instance_id, "music", &nested).await?
-                    {
-                        let updated_at = chrono::Utc::now().to_rfc3339();
-                        let _: () = conn
-                            .set(
-                                format!("streambot:{instance_id}:dashboard:updated_at"),
-                                &updated_at,
-                            )
-                            .await?;
-                        let outbound = delta.get("songrequest").cloned().unwrap_or(Value::Null);
-                        notify_cloud_delta_viewers(
-                            state,
-                            instance_id,
-                            "notify_song_request_update",
-                            "music",
-                            outbound,
+                let nested = json!({"songrequest": songrequest});
+                if let Some(delta) =
+                    cache_dashboard_delta(&mut conn, instance_id, "music", &nested).await?
+                {
+                    let updated_at = chrono::Utc::now().to_rfc3339();
+                    let _: () = conn
+                        .set(
+                            format!("streambot:{instance_id}:dashboard:updated_at"),
                             &updated_at,
                         )
-                        .await;
-                    }
+                        .await?;
+                    let outbound = delta.get("songrequest").cloned().unwrap_or(Value::Null);
+                    notify_cloud_delta_viewers(
+                        state,
+                        instance_id,
+                        "notify_song_request_update",
+                        "music",
+                        outbound,
+                        &updated_at,
+                    )
+                    .await;
                 }
             }
 
@@ -2176,62 +2172,60 @@ fn normalize_song_request_payload(value: &Value) -> Option<Value> {
 
     // Current Backend 3.0 shape uses items/total/current_index. Keep support for
     // the older queue-based snapshot so cached instances upgrade seamlessly.
-    if !out.contains_key("items") {
-        if let Some(queue) = source_map.get("queue").and_then(Value::as_array) {
-            let title_map = source_map.get("title_map").and_then(Value::as_object);
-            let current_url = source_map.get("current_url").and_then(Value::as_str);
-            let current_index = source_map
-                .get("queue_position")
-                .and_then(Value::as_u64)
-                .unwrap_or(0) as usize;
+    if !out.contains_key("items")
+        && let Some(queue) = source_map.get("queue").and_then(Value::as_array)
+    {
+        let title_map = source_map.get("title_map").and_then(Value::as_object);
+        let current_url = source_map.get("current_url").and_then(Value::as_str);
+        let current_index = source_map
+            .get("queue_position")
+            .and_then(Value::as_u64)
+            .unwrap_or(0) as usize;
 
-            let items = queue
-                .iter()
-                .enumerate()
-                .map(|(index, item)| {
-                    if let Some(item_map) = item.as_object() {
-                        let mut normalized = item_map.clone();
-                        normalized.entry("index").or_insert_with(|| json!(index));
-                        let item_url = normalized
-                            .get("url")
-                            .and_then(Value::as_str)
-                            .map(str::to_owned);
-                        if !normalized.contains_key("id") {
-                            if let Some(url) = item_url.as_deref() {
-                                normalized.insert("id".into(), json!(url));
-                            }
-                        }
-                        if !normalized.contains_key("title") {
-                            if let Some(url) = item_url.as_deref() {
-                                if let Some(title) = title_map.and_then(|map| map.get(url)) {
-                                    normalized.insert("title".into(), title.clone());
-                                }
-                            }
-                        }
-                        if !normalized.contains_key("current") {
-                            let current =
-                                item_url.as_deref() == current_url || index == current_index;
-                            normalized.insert("current".into(), json!(current));
-                        }
-                        Value::Object(normalized)
-                    } else {
-                        let url = item.as_str().unwrap_or_default();
-                        let title = title_map
-                            .and_then(|map| map.get(url))
-                            .cloned()
-                            .unwrap_or(Value::Null);
-                        json!({
-                            "id": url,
-                            "index": index,
-                            "url": url,
-                            "title": title,
-                            "current": current_url == Some(url) || index == current_index
-                        })
+        let items = queue
+            .iter()
+            .enumerate()
+            .map(|(index, item)| {
+                if let Some(item_map) = item.as_object() {
+                    let mut normalized = item_map.clone();
+                    normalized.entry("index").or_insert_with(|| json!(index));
+                    let item_url = normalized
+                        .get("url")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned);
+                    if !normalized.contains_key("id")
+                        && let Some(url) = item_url.as_deref()
+                    {
+                        normalized.insert("id".into(), json!(url));
                     }
-                })
-                .collect::<Vec<_>>();
-            out.insert("items".into(), Value::Array(items));
-        }
+                    if !normalized.contains_key("title")
+                        && let Some(url) = item_url.as_deref()
+                        && let Some(title) = title_map.and_then(|map| map.get(url))
+                    {
+                        normalized.insert("title".into(), title.clone());
+                    }
+                    if !normalized.contains_key("current") {
+                        let current = item_url.as_deref() == current_url || index == current_index;
+                        normalized.insert("current".into(), json!(current));
+                    }
+                    Value::Object(normalized)
+                } else {
+                    let url = item.as_str().unwrap_or_default();
+                    let title = title_map
+                        .and_then(|map| map.get(url))
+                        .cloned()
+                        .unwrap_or(Value::Null);
+                    json!({
+                        "id": url,
+                        "index": index,
+                        "url": url,
+                        "title": title,
+                        "current": current_url == Some(url) || index == current_index
+                    })
+                }
+            })
+            .collect::<Vec<_>>();
+        out.insert("items".into(), Value::Array(items));
     }
 
     if !out.contains_key("total") {
@@ -2244,10 +2238,10 @@ fn normalize_song_request_payload(value: &Value) -> Option<Value> {
             out.insert("total".into(), total);
         }
     }
-    if !out.contains_key("current_index") {
-        if let Some(index) = source_map.get("queue_position") {
-            out.insert("current_index".into(), index.clone());
-        }
+    if !out.contains_key("current_index")
+        && let Some(index) = source_map.get("queue_position")
+    {
+        out.insert("current_index".into(), index.clone());
     }
 
     Some(Value::Object(out))

@@ -220,12 +220,12 @@ pub(crate) async fn websocket_update_user_settings(
         None => None,
     };
 
-    if let Some(layouts) = dashboard_layouts {
-        if !layouts.is_object() {
-            return Err(AppError::BadRequest(
-                "dashboard_layouts must be a JSON object".into(),
-            ));
-        }
+    if let Some(layouts) = dashboard_layouts
+        && !layouts.is_object()
+    {
+        return Err(AppError::BadRequest(
+            "dashboard_layouts must be a JSON object".into(),
+        ));
     }
 
     sqlx::query(
@@ -270,7 +270,7 @@ pub(crate) async fn websocket_streamers(
         FROM streamers s WHERE s.id = ANY($1)
         ORDER BY s.display_name
     "#).bind(&session.streamer_ids).bind(&session.owner_streamer_ids).fetch_all(&state.db).await?;
-    Ok(serde_json::to_value(rows).map_err(|e| AppError::Internal(e.into()))?)
+    serde_json::to_value(rows).map_err(|e| AppError::Internal(e.into()))
 }
 
 pub(crate) async fn websocket_create_instance(

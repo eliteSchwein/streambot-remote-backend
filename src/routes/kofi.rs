@@ -107,12 +107,12 @@ fn normalize_relay_urls(value: Option<&Value>) -> Result<Vec<String>, AppError> 
         if host.eq_ignore_ascii_case("localhost") || host.ends_with(".localhost") {
             return Err(AppError::BadRequest("relay URL host is not allowed".into()));
         }
-        if let Ok(ip) = host.parse::<IpAddr>() {
-            if is_forbidden_literal_ip(ip) {
-                return Err(AppError::BadRequest(
-                    "relay URL may not target a private/local address".into(),
-                ));
-            }
+        if let Ok(ip) = host.parse::<IpAddr>()
+            && is_forbidden_literal_ip(ip)
+        {
+            return Err(AppError::BadRequest(
+                "relay URL may not target a private/local address".into(),
+            ));
         }
         output.push(parsed.to_string());
     }

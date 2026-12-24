@@ -163,12 +163,12 @@ pub(crate) async fn websocket_dashboard_action(
     // A moderator may manage normal users, but must never be able to punish or
     // demote the broadcaster/another moderator through the cloud panel. Owners
     // are not restricted by this guard.
-    if role == "mod" && is_user_targeted_moderation_action(action) {
-        if let Some(target) = moderation_target(&payload) {
-            if target_is_protected_moderator(app, instance_id, target).await? {
-                return Err(AppError::Forbidden);
-            }
-        }
+    if role == "mod"
+        && is_user_targeted_moderation_action(action)
+        && let Some(target) = moderation_target(&payload)
+        && target_is_protected_moderator(app, instance_id, target).await?
+    {
+        return Err(AppError::Forbidden);
     }
     let sender = app
         .streambot_connections
@@ -292,10 +292,10 @@ async fn target_is_protected_moderator(
     .fetch_optional(&app.db)
     .await?;
 
-    if let Some((owner_id, owner_login)) = owner {
-        if owner_id.eq_ignore_ascii_case(target) || owner_login.eq_ignore_ascii_case(target) {
-            return Ok(true);
-        }
+    if let Some((owner_id, owner_login)) = owner
+        && (owner_id.eq_ignore_ascii_case(target) || owner_login.eq_ignore_ascii_case(target))
+    {
+        return Ok(true);
     }
 
     let moderators = load_moderator_map(app, instance_id).await?;

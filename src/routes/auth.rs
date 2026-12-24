@@ -145,12 +145,14 @@ pub async fn bot_start(
     tracing::info!(return_url = %return_url, redirect_uri = %redirect_uri, "starting bot OAuth");
     oauth_start(
         &state,
-        "bot",
-        None,
-        None,
-        Some(return_url),
-        redirect_uri,
-        None,
+        OauthState {
+            kind: "bot".into(),
+            streamer_id: None,
+            streamer_login: None,
+            return_url: Some(return_url),
+            redirect_uri,
+            pairing_id: None,
+        },
         BOT_SCOPES,
         true,
     )
@@ -168,12 +170,14 @@ pub async fn message_bot_start(
     tracing::info!(return_url = %return_url, redirect_uri = %redirect_uri, "starting message-bot OAuth broker flow");
     oauth_start(
         &state,
-        "message_bot",
-        None,
-        None,
-        Some(return_url),
-        redirect_uri,
-        None,
+        OauthState {
+            kind: "message_bot".into(),
+            streamer_id: None,
+            streamer_login: None,
+            return_url: Some(return_url),
+            redirect_uri,
+            pairing_id: None,
+        },
         MESSAGE_SCOPES,
         true,
     )
@@ -189,12 +193,14 @@ pub async fn login_start(
     tracing::info!(redirect_uri = %redirect_uri, "starting Streambot cloud user login");
     oauth_start(
         &state,
-        "login",
-        None,
-        None,
-        None,
-        redirect_uri,
-        None,
+        OauthState {
+            kind: "login".into(),
+            streamer_id: None,
+            streamer_login: None,
+            return_url: None,
+            redirect_uri,
+            pairing_id: None,
+        },
         LOGIN_SCOPES,
         true,
     )
@@ -203,24 +209,11 @@ pub async fn login_start(
 
 async fn oauth_start(
     state: &AppState,
-    kind: &str,
-    streamer_id: Option<Uuid>,
-    streamer_login: Option<String>,
-    return_url: Option<String>,
-    redirect_uri: String,
-    pairing_id: Option<Uuid>,
+    payload: OauthState,
     scopes: &[&str],
     force_verify: bool,
 ) -> Result<Redirect, AppError> {
     let nonce = random_state();
-    let payload = OauthState {
-        kind: kind.into(),
-        streamer_id,
-        streamer_login,
-        return_url,
-        redirect_uri: redirect_uri.clone(),
-        pairing_id,
-    };
     let mut conn = state.valkey.get_multiplexed_async_connection().await?;
     let _: () = conn
         .set_ex(
@@ -230,7 +223,7 @@ async fn oauth_start(
         )
         .await?;
     Ok(Redirect::temporary(&state.twitch.authorize_url(
-        &redirect_uri,
+        &payload.redirect_uri,
         &nonce,
         scopes,
         force_verify,

@@ -130,6 +130,34 @@ fn override_is_usable(url: &str, host: &str, webrtc_port: u16) -> bool {
     !(same_host && parsed.port().is_some_and(|port| port != webrtc_port))
 }
 
+fn optional(name: &str) -> Option<String> {
+    env::var(name)
+        .ok()
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
+}
+
+fn port(name: &str, default: u16) -> anyhow::Result<u16> {
+    match optional(name) {
+        Some(value) => value
+            .parse()
+            .map_err(|_| anyhow::anyhow!("{name} must be a port number")),
+        None => Ok(default),
+    }
+}
+
+fn required(name: &str) -> anyhow::Result<String> {
+    env::var(name).map_err(|_| anyhow::anyhow!("missing required environment variable {name}"))
+}
+
+fn required_non_empty(name: &str) -> anyhow::Result<String> {
+    let value = required(name)?;
+    if value.trim().is_empty() {
+        anyhow::bail!("environment variable {name} must not be empty");
+    }
+    Ok(value.trim().to_owned())
+}
+
 #[cfg(test)]
 mod tests {
     use super::override_is_usable;
@@ -167,32 +195,4 @@ mod tests {
             18889
         ));
     }
-}
-
-fn optional(name: &str) -> Option<String> {
-    env::var(name)
-        .ok()
-        .map(|value| value.trim().to_owned())
-        .filter(|value| !value.is_empty())
-}
-
-fn port(name: &str, default: u16) -> anyhow::Result<u16> {
-    match optional(name) {
-        Some(value) => value
-            .parse()
-            .map_err(|_| anyhow::anyhow!("{name} must be a port number")),
-        None => Ok(default),
-    }
-}
-
-fn required(name: &str) -> anyhow::Result<String> {
-    env::var(name).map_err(|_| anyhow::anyhow!("missing required environment variable {name}"))
-}
-
-fn required_non_empty(name: &str) -> anyhow::Result<String> {
-    let value = required(name)?;
-    if value.trim().is_empty() {
-        anyhow::bail!("environment variable {name} must not be empty");
-    }
-    Ok(value.trim().to_owned())
 }
