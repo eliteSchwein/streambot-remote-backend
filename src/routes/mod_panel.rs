@@ -4,6 +4,7 @@ use uuid::Uuid;
 
 use crate::{
     error::AppError,
+    routes::panel_policy,
     routes::streambot::{STARTUP_METHOD, load_moderator_map, moderator_map_contains},
     session::Session,
     state::AppState,
@@ -143,7 +144,7 @@ pub(crate) async fn websocket_dashboard_action(
     instance_id: Uuid,
     section: &str,
     action: &str,
-    payload: Value,
+    mut payload: Value,
     request_id: Uuid,
 ) -> Result<(), AppError> {
     let role = require_access(app, session, instance_id).await?;
@@ -154,21 +155,21 @@ pub(crate) async fn websocket_dashboard_action(
         return Err(AppError::BadRequest("action cannot be empty".into()));
     }
 
-    // Promotions are intentionally not exposed through the cloud panel.
-    // Adding moderators/VIPs must be done directly on Twitch/local Streambot.
-    if matches!(action, "twitch_moderator" | "twitch_vip") {
+    // Promotions, for example, are intentionally not exposed: adding moderators/VIPs
+    // must be done directly on Twitch/local Streambot.
+    if !panel_policy::is_allowed(section, action, &payload) {
+        tracing::warn!(%instance_id, action, "dashboard action refused");
         return Err(AppError::Forbidden);
     }
 
     // A moderator may manage normal users, but must never be able to punish or
     // demote the broadcaster/another moderator through the cloud panel. Owners
     // are not restricted by this guard.
-    if role == "mod"
-        && is_user_targeted_moderation_action(action)
-        && let Some(target) = moderation_target(&payload)
-        && target_is_protected_moderator(app, instance_id, target).await?
-    {
-        return Err(AppError::Forbidden);
+    if panel_policy::targets_a_user(action) {
+        let target = panel_policy::take_target(&mut payload)?;
+        if role == "mod" && target_is_protected_moderator(app, instance_id, &target).await? {
+            return Err(AppError::Forbidden);
+        }
     }
     let sender = app
         .streambot_connections
@@ -208,35 +209,6 @@ pub(crate) async fn websocket_dashboard_action(
 
 pub fn valid_dashboard_section(section: &str) -> bool {
     DASHBOARD_SECTIONS.contains(&section)
-}
-
-fn is_user_targeted_moderation_action(action: &str) -> bool {
-    matches!(
-        action,
-        "twitch_timeout"
-            | "twitch_ban"
-            | "twitch_unban"
-            | "twitch_warn"
-            | "twitch_unmoderator"
-            | "twitch_unvip"
-    )
-}
-
-fn moderation_target(payload: &Value) -> Option<&str> {
-    let map = payload.as_object()?;
-    [
-        "user_id",
-        "user",
-        "username",
-        "login",
-        "target_user_id",
-        "target_user",
-        "target",
-    ]
-    .into_iter()
-    .find_map(|key| map.get(key).and_then(Value::as_str))
-    .map(str::trim)
-    .filter(|value| !value.is_empty())
 }
 
 fn moderator_map_matches_target(value: &Value, target: &str) -> bool {

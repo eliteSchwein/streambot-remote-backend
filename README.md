@@ -264,6 +264,8 @@ A section action body is:
 
 and is forwarded to Streambot as `type: "dashboard_action"` with `section`, `action`, `payload`, `request_id` and `requested_by`.
 
+Only the actions the panel offers are forwarded; everything else is refused with `forbidden`. The list, including the allowed OBS requests and Yolobox orders, is in `src/routes/panel_policy.rs`, and Streambot checks its own copy (`src/cloud/policy.rs`) again. A new panel action has to be added to both. Moderation actions name exactly one user, and moderators cannot target the broadcaster or other moderators.
+
 ### Yolobox preview
 
 Streambot may push a small still preview over the authenticated websocket:
