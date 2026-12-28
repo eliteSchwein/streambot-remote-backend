@@ -167,6 +167,33 @@ list is sent when the Streambot connects and whenever someone joins or leaves:
 {"type":"notify_cloud_moderators","moderators":[{"twitch_user_id":"123","login":"some_mod","display_name":"Some Mod"}]}
 ```
 
+### Bot2Bot
+
+Bots of the same streamer can send each other alerts, macro triggers and events. The cloud relays them; it takes the sender from the authenticated socket and never delivers to a bot of another streamer. The receiving Streambot decides what it accepts.
+
+The cloud lists the other bots when a Streambot connects and whenever one is added, removed, connects or disconnects:
+
+```json
+{"type":"bot2bot_peers","peers":[{"instance_id":"...","name":"Second PC","online":true}]}
+```
+
+Streambot -> cloud. `kind` is `alert`, `macro` or `event`. Without `to` the message goes to every other bot. `hops` counts how often a message was answered by another message; from 3 on it is refused:
+
+```json
+{"type":"bot2bot_send","id":"...","to":["<instance_id>"],"kind":"macro","name":"wave","hops":0,"payload":{"macro":"wave","variables":{}}}
+```
+
+Cloud -> receiver, and the answer to the sender:
+
+```json
+{"type":"bot2bot_message","id":"...","from":{"instance_id":"...","name":"Main"},"kind":"macro","hops":0,"payload":{}}
+{"type":"bot2bot_result","id":"...","error":null,"receivers":[{"instance_id":"...","name":"Second PC","delivered":true}]}
+```
+
+- Limits: 60 messages per 10 seconds and bot, 32 KiB payload. Messages to offline bots are not stored.
+- `delivered` means that the message was handed to the socket of the bot, not that the bot accepted it.
+- The owner gets `{"type":"notify_bot2bot_activity","entries":[...]}` when `/ws/user` connects and `{"type":"notify_bot2bot_activity","entry":{...}}` for each message. Valkey keeps the last 50 per streamer for 7 days, without the payload.
+
 ### Mod-panel API
 
 All routes use the cloud `/auth/login` session cookie.

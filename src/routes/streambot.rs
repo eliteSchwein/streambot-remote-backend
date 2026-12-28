@@ -28,6 +28,7 @@ use crate::{
             websocket_create_instance, websocket_delete_instance, websocket_me,
             websocket_streamers, websocket_update_user_settings, websocket_user_settings,
         },
+        bot2bot,
         kofi::{
             websocket_delete_kofi_settings, websocket_kofi_settings, websocket_save_kofi_settings,
         },
@@ -258,6 +259,7 @@ pub async fn registration_verify(
     )
     .await;
 
+    bot2bot::publish_peers(&state, request.streamer_id).await;
     tracing::info!(pairing_id=%body.pairing_id, %instance_id, streamer_id=%request.streamer_id, "Streambot registration completed by PIN");
     Ok(Json(VerifyRegistrationResponse {
         streamer_id: request.streamer_id,
@@ -358,6 +360,11 @@ async fn handle_user_socket(state: AppState, socket: WebSocket, session: Session
                     .to_string()
                     .into(),
             ))
+            .await;
+    }
+    if let Ok(activity) = bot2bot::activity(&state, &session).await {
+        let _ = sender
+            .send(Message::Text(activity.to_string().into()))
             .await;
     }
     if let Ok(integrations) = websocket_kofi_settings(&state, &session).await {
@@ -794,6 +801,7 @@ async fn handle_user_message(
                 .ok_or_else(|| AppError::BadRequest("name is required".into()))?;
 
             let instance = websocket_create_instance(state, session, streamer_id, name).await?;
+            bot2bot::publish_peers(state, streamer_id).await;
 
             // Creation is intentionally emitted as two ordered notifications:
             // 1. immediate creation event (also carries the one-time token)
@@ -858,6 +866,7 @@ async fn handle_user_message(
                 .await
                 .remove(&instance_id);
             purge_instance_cache(state, instance_id).await;
+            bot2bot::publish_peers(state, streamer_id).await;
 
             let instances = websocket_instances(state, session).await?;
             Ok(Some(json!({
@@ -1034,7 +1043,7 @@ fn spawn_registration_countdown(
     });
 }
 
-async fn notify_user(state: &AppState, twitch_user_id: &str, value: Value) {
+pub(crate) async fn notify_user(state: &AppState, twitch_user_id: &str, value: Value) {
     let text = value.to_string();
     let mut connections = state.user_connections.write().await;
     if let Some(list) = connections.get_mut(twitch_user_id) {
@@ -1335,6 +1344,7 @@ async fn handle_socket(
             .write()
             .await
             .remove(&instance_id);
+        bot2bot::publish_peers(&state, streamer_id).await;
         return;
     }
 
@@ -1347,6 +1357,7 @@ async fn handle_socket(
     });
 
     publish_connected_moderators(&state, instance_id).await;
+    bot2bot::publish_peers(&state, streamer_id).await;
 
     let mut heartbeat = tokio::time::interval(Duration::from_secs(HEARTBEAT_INTERVAL_SECONDS));
     heartbeat.set_missed_tick_behavior(MissedTickBehavior::Delay);
@@ -1413,6 +1424,7 @@ async fn handle_socket(
             conn.del(format!("streambot:{instance_id}:online")).await;
     }
     notify_instance_presence(&state, streamer_id, instance_id, false).await;
+    bot2bot::publish_peers(&state, streamer_id).await;
     tracing::info!(%instance_id, "Streambot websocket disconnected");
 }
 
@@ -2143,6 +2155,9 @@ async fn handle_streambot_message(
         "webcam_stream_start" => start_webcam_stream(state, instance_id, &value).await?,
         "webcam_stream_stop" => stop_webcam_stream(state, instance_id, &value).await?,
         "webcam_camera_removed" => remove_webcam_camera(state, instance_id, &value).await?,
+        "bot2bot_send" => {
+            bot2bot::relay(state, &mut conn, streamer_id, instance_id, &value).await?;
+        }
         "hello" | "heartbeat" => {}
         _ => {
             let _: () = conn
