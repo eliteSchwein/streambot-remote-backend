@@ -2274,6 +2274,7 @@ fn cloud_notify_method_section(method: &str) -> Option<&'static str> {
         }
         "notify_rotating_scene_update" | "rotating_scene" => Some("rotating_scene"),
         "notify_audio_update" | "notify_audio_outputs_update" | "audio" => Some("audio"),
+        "notify_microphones_update" | "microphones" => Some("microphones"),
         "notify_obs_update" | "obs" => Some("obs"),
         "notify_yolobox_update" | "yolobox" => Some("yolobox"),
         _ => None,
@@ -2290,6 +2291,7 @@ fn section_notify_method(section: &str) -> &'static str {
         "channel_points" => "notify_channel_point_update",
         "rotating_scene" => "notify_rotating_scene_update",
         "audio" => "notify_audio_update",
+        "microphones" => "notify_microphones_update",
         "obs" => "notify_obs_update",
         "yolobox" => "notify_yolobox_update",
         _ => "notify_dashboard_update",

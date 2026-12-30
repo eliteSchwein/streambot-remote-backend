@@ -10,7 +10,7 @@ use crate::{
     state::AppState,
 };
 
-pub const DASHBOARD_SECTIONS: [&str; 10] = [
+pub const DASHBOARD_SECTIONS: [&str; 11] = [
     "music",
     "giveaway",
     "interactions",
@@ -19,6 +19,7 @@ pub const DASHBOARD_SECTIONS: [&str; 10] = [
     "channel_points",
     "rotating_scene",
     "audio",
+    "microphones",
     "obs",
     "yolobox",
 ];

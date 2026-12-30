@@ -61,6 +61,19 @@ const YOLOBOX_ORDERS: &[&str] = &[
     "order_tab_change",
 ];
 
+/// What a moderator may change of a microphone the streamer has released on the Streambot.
+const MICROPHONE_FIELDS: &[&str] = &[
+    "volume",
+    "muted",
+    "noise_reduction",
+    "noise_strength",
+    "low_cut",
+    "gate",
+    "compressor",
+    "bass",
+    "treble",
+];
+
 /// Every field that names a user, for the panel or for Streambot.
 const TARGET_FIELDS: &[&str] = &[
     "user",
@@ -84,6 +97,12 @@ pub(crate) fn is_allowed(section: &str, action: &str, payload: &Value) -> bool {
     match action {
         "obs.command" => one_of("method", OBS_REQUESTS),
         "yolobox.execute" => one_of("orderID", YOLOBOX_ORDERS),
+        "microphone_remote_update" => payload.as_object().is_some_and(|fields| {
+            fields.get("id").is_some_and(Value::is_string)
+                && fields
+                    .keys()
+                    .all(|key| key == "id" || MICROPHONE_FIELDS.contains(&key.as_str()))
+        }),
         // `play` of the section `music` is short for `music.play`.
         _ if !action.contains(['.', '_']) => {
             section == "music" && ACTIONS.contains(&format!("music.{action}").as_str())
@@ -178,6 +197,29 @@ mod tests {
             |order: &str| is_allowed("yolobox", "yolobox.execute", &json!({"orderID": order}));
         assert!(YOLOBOX_ORDERS.iter().all(|order| yolobox(order)));
         assert!(!yolobox("order_live_status"));
+    }
+
+    #[test]
+    fn microphones_only_get_sound_settings() {
+        let update =
+            |payload: Value| is_allowed("microphones", "microphone_remote_update", &payload);
+        assert!(update(
+            json!({"id": "a", "muted": true, "volume": 80, "gate": -40})
+        ));
+        for payload in [
+            json!({"id": "a", "source": "other"}),
+            json!({"id": "a", "cloud_control": true}),
+            json!({"id": "a", "delay": 5}),
+            json!({"volume": 80}),
+            Value::Null,
+        ] {
+            assert!(!update(payload.clone()), "{payload}");
+        }
+        assert!(!is_allowed(
+            "microphones",
+            "webcam_microphone_update",
+            &json!({"id": "a"})
+        ));
     }
 
     #[test]

@@ -258,6 +258,7 @@ The remote dashboard is owner/mod accessible and uses Valkey as the state cache.
 - `channel_points`
 - `rotating_scene`
 - `audio`
+- `microphones` — `{"items":[…]}`, only the microphones the streamer has released for moderators; changed with `microphone_remote_update` (`id` plus sound settings)
 - `obs`
 - `yolobox`
 
